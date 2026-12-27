@@ -5,11 +5,18 @@ import com.all.yt.data.ChatResult
 import com.all.yt.data.ChatToolCall
 import com.all.yt.data.TokenUsage
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 
 class OpenAiSseAccumulator(
     private val onDelta: (ChatDelta) -> Unit = {},
 ) {
+    /**
+     * 累积文本上限（字符）。
+     *
+     * 上游持续输出时读超时不会触发，文本会一直增长；设硬上限避免单请求吃满内存。
+     */
+    private val maxTextChars = 8 * 1024 * 1024
     private val text = StringBuilder()
     private val reasoning = StringBuilder()
     private val toolBuilders = LinkedHashMap<Int, ToolBuilder>()
@@ -57,12 +64,12 @@ class OpenAiSseAccumulator(
             }.takeIf { it != "null" }.orEmpty()
             if (content.isNotEmpty()) {
                 if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
-                text.append(content)
+                appendBounded(text, content)
                 onDelta(ChatDelta(content = content))
             }
             if (reasoningContent.isNotEmpty()) {
                 if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
-                reasoning.append(reasoningContent)
+                appendBounded(reasoning, reasoningContent)
                 onDelta(ChatDelta(reasoning = reasoningContent))
             }
             delta.optJSONArray("tool_calls")?.let { calls ->
@@ -92,6 +99,12 @@ class OpenAiSseAccumulator(
             }
         }
         choice.optString("finish_reason", "").takeIf { it.isNotBlank() && it != "null" }?.let { finishReason = it }
+    }
+
+    private fun appendBounded(builder: StringBuilder, value: String) {
+        if (builder.length >= maxTextChars) return
+        val room = maxTextChars - builder.length
+        builder.append(value, 0, minOf(value.length, room))
     }
 
     fun result(
@@ -188,6 +201,17 @@ class OpenAiSseAccumulator(
 }
 
 object SseReader {
+    /**
+     * 单次 SSE 流的帧数上限。
+     *
+     * 上游一直发数据时读超时不会触发，帧数与累积文本会无限增长；
+     * 设一个硬上限让异常流能尽早失败，而不是把内存吃光。
+     */
+    private const val MAX_FRAMES = 100_000
+
+    /** 单帧最大长度（字节），防止单个超长 data 帧占满内存。 */
+    private const val MAX_FRAME_CHARS = 4 * 1024 * 1024
+
     /** Delivers SSE frames, joining data lines with a newline. Return false to stop reading. */
     fun read(connection: HttpURLConnection, onData: (String) -> Boolean) {
         connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader -> read(reader, onData) }
@@ -195,14 +219,22 @@ object SseReader {
 
     internal fun read(reader: java.io.BufferedReader, onData: (String) -> Boolean) {
         val dataLines = ArrayList<String>()
+        var frameCount = 0
         fun dispatch(): Boolean {
             if (dataLines.isEmpty()) return true
             val data = dataLines.joinToString("\n")
             dataLines.clear()
+            frameCount++
+            if (frameCount > MAX_FRAMES) {
+                throw IOException("SSE 帧数超过 $MAX_FRAMES 上限")
+            }
             return onData(data)
         }
         while (true) {
             val line = reader.readLine() ?: break
+            if (line.length > MAX_FRAME_CHARS) {
+                throw IOException("SSE 单行长度超过 $MAX_FRAME_CHARS 上限")
+            }
             when {
                 line.isEmpty() -> if (!dispatch()) return
                 line.startsWith("data:") -> dataLines.add(line.removePrefix("data:").removePrefix(" "))

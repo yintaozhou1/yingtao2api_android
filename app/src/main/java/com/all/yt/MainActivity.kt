@@ -213,6 +213,9 @@ private fun CherryRoot() {
                 pendingClaim = Triple(fresh, prepared.claimToken, prepared.points)
                 captchaLauncher.launch(Intent(context, RaccoonClaimActivity::class.java))
             } catch (e: CancellationException) {
+                // 协程被取消（页面销毁）时必须清掉 busy 标记，
+                // 否则这个账号会永久显示「准备领取…」并且再也发起不了领取。
+                finishRaccoonItem(accountId)
                 throw e
             } catch (e: Throwable) {
                 repo.postNotice("准备领取失败：${e.message}")
@@ -238,6 +241,19 @@ private fun CherryRoot() {
             return@LaunchedEffect
         }
         startRaccoonClaim(id)
+    }
+
+    // 页面销毁时清理领取会话：等待滑块验证期间 Activity 被重建，
+    // 旧的 pendingClaim 与 busy 标记会留在仓库里，账号再也发不起领取。
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingClaim = null
+            raccoonClaimingId?.let { repo.setBusy("checkin:$it", null) }
+            raccoonClaimingId = null
+            raccoonQueue = emptyList()
+            raccoonBatchBusy = false
+            repo.setBusy("checkin-channel:${Channel.RACCOON.id}", null)
+        }
     }
 
     fun startGateway() {
