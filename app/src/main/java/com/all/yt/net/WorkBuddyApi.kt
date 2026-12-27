@@ -252,8 +252,18 @@ object WorkBuddyApi {
         )
     }
 
-    suspend fun checkin(account: Account): CheckinResult {
+    suspend fun checkin(account: Account, knownStatus: CheckinStatus? = null): CheckinResult {
         val p = product(account.channel) ?: error("不支持的 WorkBuddy 渠道")
+        // 调用方已经查过今日状态时直接用，不再多打一次状态请求。
+        if (knownStatus?.todayCheckedIn == true) {
+            return CheckinResult(
+                ok = true,
+                alreadyCheckedIn = true,
+                credit = 0.0,
+                streakDays = knownStatus.streakDays,
+                message = "今日已签到",
+            )
+        }
         val result = Http.postJson(
             "${p.endpoint}/v2/billing/meter/daily-checkin",
             authHeaders(account) + mapOf("X-Product" to "SaaS", "X-Product-Code" to p.productCode),

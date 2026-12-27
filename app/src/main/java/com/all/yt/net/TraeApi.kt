@@ -364,9 +364,10 @@ object TraeApi {
         )
     }
 
-    suspend fun checkin(account: Account): CheckinResult {
+    suspend fun checkin(account: Account, knownStatus: CheckinStatus? = null): CheckinResult {
         // 先查状态：已签到的账号不能再发 claim（上游幂等返回 code=0 会被误当成新签到成功）。
-        val before = runCatching { checkinStatus(account) }.getOrNull()
+        // 调用方已经查过就复用，不再多打一次。
+        val before = knownStatus ?: runCatching { checkinStatus(account) }.getOrNull()
         if (before != null) {
             if (!before.active) return CheckinResult(false, message = "签到活动未开启")
             if (before.todayCheckedIn) {

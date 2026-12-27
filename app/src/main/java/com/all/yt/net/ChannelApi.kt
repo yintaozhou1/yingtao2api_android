@@ -41,10 +41,17 @@ object ChannelApi {
         else -> CheckinStatus()
     }
 
-    suspend fun checkin(account: Account): CheckinResult = when (account.channel) {
-        Channel.WORKBUDDY_CN.id, Channel.WORKBUDDY_INTL.id -> WorkBuddyApi.checkin(account)
-        Channel.TRAE.id -> TraeApi.checkin(account)
-        Channel.RACCOON.id -> RaccoonApi.checkin(account)
+    /**
+     * 发起签到。
+     *
+     * [knownStatus] 是调用方已经拿到的今日上游状态（可能是本地缓存，也可能是刚查过的）。
+     * 传入后适配器不会再重复查询一次状态，直接用它决定是否发签到请求。
+     * WorkBuddy / TRAE 的适配器都支持这个短路；Raccoon 用它避开那组昂贵的 web 活动查询。
+     */
+    suspend fun checkin(account: Account, knownStatus: CheckinStatus? = null): CheckinResult = when (account.channel) {
+        Channel.WORKBUDDY_CN.id, Channel.WORKBUDDY_INTL.id -> WorkBuddyApi.checkin(account, knownStatus)
+        Channel.TRAE.id -> TraeApi.checkin(account, knownStatus)
+        Channel.RACCOON.id -> RaccoonApi.checkin(account, knownStatus)
         else -> CheckinResult(false, message = "不支持的渠道")
     }
 

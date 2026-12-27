@@ -30,6 +30,7 @@ import androidx.navigation3.runtime.NavEntry
 import com.all.yt.data.Account
 import com.all.yt.data.AppRepository
 import com.all.yt.data.Channel
+import com.all.yt.data.isCheckedInToday
 import com.all.yt.net.ChannelApi
 import com.all.yt.net.ModelProbe
 import com.all.yt.net.RaccoonApi
@@ -348,6 +349,8 @@ private fun CherryRoot() {
                 val pending = ArrayList<String>()
                 var queryFailed = 0
                 for (account in accounts) {
+                    // 本地已记录今天领过：直接跳过，不再查上游。
+                    if (account.isCheckedInToday()) continue
                     val status = repo.refreshCheckinStatus(account.id).getOrNull()
                     when {
                         status == null -> queryFailed++

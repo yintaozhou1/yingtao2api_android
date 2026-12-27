@@ -344,8 +344,9 @@ object RaccoonApi {
         )
     }
 
-    suspend fun checkin(account: Account): CheckinResult {
-        val status = checkinStatus(account)
+    suspend fun checkin(account: Account, knownStatus: CheckinStatus? = null): CheckinResult {
+        // Raccoon 的状态查询要打一串 web 活动接口，代价最高；调用方已经查过就复用。
+        val status = knownStatus ?: checkinStatus(account)
         return when {
             status.todayCheckedIn -> CheckinResult(true, alreadyCheckedIn = true, credit = 0.0, message = "今日 300 积分已领取")
             status.needsCaptcha -> CheckinResult(

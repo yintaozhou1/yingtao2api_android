@@ -50,6 +50,18 @@ data class Account(
     val streakDays: Int = 0,
     val todayCheckedIn: Boolean = false,
     val lastCheckinAt: Long = 0L,
+    /**
+     * 本地记录的上一次签到自然日（Asia/Shanghai，yyyy-MM-dd）。
+     * 跨天后本地签到记录失效，避免拿昨天的“今日已签到”当今天的结论。
+     */
+    val lastCheckinDay: String = "",
+    /**
+     * 上游最近一次状态查询给出的“当前可签到”结论。
+     * 与 [lastCheckinDay] 同步失效；用于决定是否需要再发一次签到请求。
+     */
+    val checkinClaimable: Boolean = false,
+    /** 上游最近一次状态查询给出的“签到活动是否开启”。 */
+    val checkinActive: Boolean = true,
     val useCount: Long = 0L,
     /** 上游账号可用额度（已格式化，如“1234 积分” / “12.3K tokens”）。 */
     val quotaText: String = "",
@@ -96,6 +108,9 @@ data class Account(
         put("streakDays", streakDays)
         put("todayCheckedIn", todayCheckedIn)
         put("lastCheckinAt", lastCheckinAt)
+        put("lastCheckinDay", lastCheckinDay)
+        put("checkinClaimable", checkinClaimable)
+        put("checkinActive", checkinActive)
         put("useCount", useCount)
         put("quotaText", quotaText)
         put("quotaUpdatedAt", quotaUpdatedAt)
@@ -140,6 +155,9 @@ data class Account(
                 streakDays = obj.optInt("streakDays", 0),
                 todayCheckedIn = obj.optBoolean("todayCheckedIn", false),
                 lastCheckinAt = obj.optLong("lastCheckinAt", 0L),
+                lastCheckinDay = obj.optString("lastCheckinDay"),
+                checkinClaimable = obj.optBoolean("checkinClaimable", false),
+                checkinActive = obj.optBoolean("checkinActive", true),
                 useCount = obj.optLong("useCount", obj.optLong("usage7d", 0L)),
                 quotaText = obj.optString("quotaText"),
                 quotaUpdatedAt = obj.optLong("quotaUpdatedAt", 0L),

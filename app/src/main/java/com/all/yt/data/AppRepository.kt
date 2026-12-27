@@ -140,18 +140,26 @@ class AppRepository private constructor() {
 
     /** 修正旧版本遗留的“已签到但显示签到成功 +N（余额 A → A）”数据。 */
     private fun healStaleCheckin(account: Account): Account {
-        if (account.todayCheckedIn && account.lastCheckinDelta > 0.0 &&
-            account.lastCheckinBefore > 0.0 && account.lastCheckinAfter > 0.0 &&
-            account.lastCheckinAfter <= account.lastCheckinBefore && account.checkinDetail.contains("签到成功")
+        // 旧版本没有记录签到自然日，只能按最后签到时间回填。
+        // 回填到哪一天决定了它今天是否还有效：昨天签的今天就该失效。
+        val day = account.lastCheckinDay.ifBlank {
+            if (account.lastCheckinAt > 0L) CheckinClock.dayOf(account.lastCheckinAt) else ""
+        }
+        val healed = if (day.isNotBlank() && day != account.lastCheckinDay) {
+            account.copy(lastCheckinDay = day)
+        } else account
+        if (healed.todayCheckedIn && healed.lastCheckinDelta > 0.0 &&
+            healed.lastCheckinBefore > 0.0 && healed.lastCheckinAfter > 0.0 &&
+            healed.lastCheckinAfter <= healed.lastCheckinBefore && healed.checkinDetail.contains("签到成功")
         ) {
-            val detail = "今日已签到" + if (account.quotaText.isNotBlank()) " · 可用 ${account.quotaText}" else ""
-            return account.copy(
+            val detail = "今日已签到" + if (healed.quotaText.isNotBlank()) " · 可用 ${healed.quotaText}" else ""
+            return healed.copy(
                 lastCheckinDelta = 0.0,
                 checkinStatus = "今日已签",
                 checkinDetail = detail,
             )
         }
-        return account
+        return healed
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -237,6 +245,7 @@ class AppRepository private constructor() {
                 quotaUpdatedAt = if (incomingQuotaFresh) account.quotaUpdatedAt else existing.quotaUpdatedAt,
                 checkinStatus = if (incomingCheckinFresh) account.checkinStatus else existing.checkinStatus,
                 checkinDetail = if (incomingCheckinFresh) account.checkinDetail else existing.checkinDetail,
+                // 签到状态按自然日合并：不同日的记录不能相互覆盖。
                 todayCheckedIn = if (incomingCheckinFresh) account.todayCheckedIn else existing.todayCheckedIn,
                 dailyCredit = if (incomingCheckinFresh) account.dailyCredit else existing.dailyCredit,
                 totalCredits = maxOf(account.totalCredits, existing.totalCredits),
@@ -245,6 +254,10 @@ class AppRepository private constructor() {
                 lastCheckinDelta = if (incomingCheckinFresh) account.lastCheckinDelta else existing.lastCheckinDelta,
                 lastCheckinBefore = if (incomingCheckinFresh) account.lastCheckinBefore else existing.lastCheckinBefore,
                 lastCheckinAfter = if (incomingCheckinFresh) account.lastCheckinAfter else existing.lastCheckinAfter,
+                // 签到记录按自然日合并：更新的记录胜出，旧日的结论不覆盖新一天。
+                lastCheckinDay = if (incomingCheckinFresh) account.lastCheckinDay else existing.lastCheckinDay,
+                checkinClaimable = if (incomingCheckinFresh) account.checkinClaimable else existing.checkinClaimable,
+                checkinActive = if (incomingCheckinFresh) account.checkinActive else existing.checkinActive,
             )
             savedId = merged.id
             current.toMutableList().also { it[index] = merged }
@@ -573,6 +586,19 @@ class AppRepository private constructor() {
 
     suspend fun checkin(accountId: String): Result<CheckinResult> {
         val account = accountById(accountId) ?: return Result.failure(IllegalStateException("账号不存在"))
+        // 本地已记录今天签到过：直接返回，不再打上游。
+        // 这是签到请求的主要节省点——手动签到、渠道批量签到都走这里。
+        if (account.isCheckedInToday()) {
+            return Result.success(
+                CheckinResult(
+                    ok = true,
+                    alreadyCheckedIn = true,
+                    credit = 0.0,
+                    streakDays = account.streakDays,
+                    message = "今日已签到",
+                ),
+            )
+        }
         setBusy("checkin:$accountId", "签到中…")
         return try {
             val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
@@ -590,11 +616,13 @@ class AppRepository private constructor() {
                 beforeValue = preSnapshot.amount
                 beforeText = preSnapshot.text
             }
-            val wasCheckedIn = fresh.todayCheckedIn
-            // WorkBuddy 等渠道先查今日状态：已签到就直接按“今日已签到”处理，
-            // 不再发 claim（部分渠道对已签到仍幂等返回成功码，会误显示“签到成功 +奖励”）。
-            // TRAE / Raccoon 在各自 *Api 内部已先查状态，这里不重复请求。
-            val statusBefore = if (account.channel != Channel.RACCOON.id && account.channel != Channel.TRAE.id) {
+            val wasCheckedIn = fresh.checkedInOn(CheckinClock.today())
+            // 查一次今日状态，再把结果传给适配器，适配器不会重查。
+            //
+            // WorkBuddy 之前是「这里查一次 + 适配器里又查一次」，重复请求已消除。
+            // Raccoon 例外：它的状态查询要打一串 web 活动接口（5 个请求），且领取本身依赖
+            // 状态结论，所以仍由适配器内部查一次，不在仓库层重复。
+            val statusBefore = if (account.channel != Channel.RACCOON.id) {
                 try {
                     ChannelApi.checkinStatus(fresh)
                 } catch (e: CancellationException) {
@@ -612,7 +640,8 @@ class AppRepository private constructor() {
                     message = "今日已签到",
                 )
             } else {
-                ChannelApi.checkin(fresh)
+                // 把已知状态传给适配器，避免适配器再查一次。
+                ChannelApi.checkin(fresh, statusBefore)
             }
             val snapshot = if (result.ok || result.alreadyCheckedIn || result.needsCaptcha) {
                 try {
@@ -647,15 +676,18 @@ class AppRepository private constructor() {
                 buildCheckinDetail(normalized, delta, beforeValue, afterValue, afterText, unit)
             }
             val now = System.currentTimeMillis()
+            val day = CheckinClock.today()
             val statusLabel = when {
                 pendingCaptcha -> "待领取"
                 normalized.alreadyCheckedIn -> "今日已签"
                 normalized.ok -> if (account.channel == Channel.RACCOON.id) "已领取" else "已签到"
-                else -> if (account.todayCheckedIn) "今日已签" else "签到失败"
+                else -> if (account.checkedInOn(day)) "今日已签" else "签到失败"
             }
             updateAccount(accountId) {
+                val signedToday = normalized.ok || normalized.alreadyCheckedIn
                 it.copy(
-                    todayCheckedIn = it.todayCheckedIn || normalized.ok || normalized.alreadyCheckedIn,
+                    // 跨天后重新计数：只看当天是否已签，不让昨天的 true 活到今天。
+                    todayCheckedIn = if (signedToday) true else it.checkedInOn(day),
                     checkinStatus = statusLabel,
                     checkinDetail = detail,
                     dailyCredit = when {
@@ -665,7 +697,12 @@ class AppRepository private constructor() {
                     },
                     totalCredits = if (delta > 0.0) it.totalCredits + delta else it.totalCredits,
                     streakDays = if (normalized.streakDays > 0) normalized.streakDays else it.streakDays,
-                    lastCheckinAt = if (normalized.ok || normalized.alreadyCheckedIn) now else it.lastCheckinAt,
+                    lastCheckinAt = if (signedToday) now else it.lastCheckinAt,
+                    // 记下自然日，跨天后本地签到记录自动失效。
+                    lastCheckinDay = if (signedToday) day else it.lastCheckinDay,
+                    // 上游状态查询结果一并落到本地，供下一次判断用。
+                    checkinClaimable = if (signedToday) false else it.checkinClaimable,
+                    checkinActive = it.checkinActive,
                     quotaText = if (snapshot != null) afterText else it.quotaText,
                     quotaValue = if (snapshot != null) afterValue else it.quotaValue,
                     quotaUpdatedAt = if (snapshot != null) now else it.quotaUpdatedAt,
@@ -689,7 +726,7 @@ class AppRepository private constructor() {
         } catch (e: Throwable) {
             updateAccount(accountId) {
                 it.copy(
-                    checkinStatus = if (it.todayCheckedIn) "今日已签" else "签到失败",
+                    checkinStatus = if (it.checkedInOn(CheckinClock.today())) "今日已签" else "签到失败",
                     checkinDetail = "签到失败：${e.message ?: "网络错误"}",
                 )
             }
@@ -768,20 +805,24 @@ class AppRepository private constructor() {
         val unit = quotaUnitOf(afterText.ifBlank { beforeText })
         val detail = buildCheckinDetail(result, delta, before, after, afterText, unit)
         val now = System.currentTimeMillis()
+        val day = CheckinClock.today()
         val statusLabel = when {
             result.ok && !result.alreadyCheckedIn -> "已领取"
             result.ok || result.alreadyCheckedIn -> "今日已签"
             else -> "领取失败"
         }
+        val signedToday = result.ok || result.alreadyCheckedIn
         updateAccount(accountId) {
             it.copy(
-                todayCheckedIn = it.todayCheckedIn || result.ok || result.alreadyCheckedIn,
+                todayCheckedIn = if (signedToday) true else it.checkedInOn(day),
                 checkinStatus = statusLabel,
                 checkinDetail = detail,
                 dailyCredit = if (delta > 0.0) delta else if (result.ok && !result.alreadyCheckedIn && result.credit > 0.0) result.credit else it.dailyCredit,
                 totalCredits = if (delta > 0.0) it.totalCredits + delta else it.totalCredits,
                 streakDays = if (result.streakDays > 0) result.streakDays else it.streakDays,
-                lastCheckinAt = if (result.ok || result.alreadyCheckedIn) now else it.lastCheckinAt,
+                lastCheckinAt = if (signedToday) now else it.lastCheckinAt,
+                lastCheckinDay = if (signedToday) day else it.lastCheckinDay,
+                checkinClaimable = if (signedToday) false else it.checkinClaimable,
                 quotaText = if (snapshot != null) afterText else it.quotaText,
                 quotaValue = if (snapshot != null) after else it.quotaValue,
                 quotaUpdatedAt = if (snapshot != null) now else it.quotaUpdatedAt,
@@ -804,8 +845,16 @@ class AppRepository private constructor() {
             throw e
         } catch (_: Throwable) {
         }
+        // 回查状态可能因为上游缓存滞后仍返回“未签到”，这里用本次领取结果覆盖回去，
+        // 否则刚领完积分的账号会被回查改回“未签到”，本地记录也就失效了。
         updateAccount(accountId) {
-            it.copy(checkinStatus = statusLabel, checkinDetail = detail)
+            it.copy(
+                checkinStatus = statusLabel,
+                checkinDetail = detail,
+                todayCheckedIn = if (signedToday) true else it.todayCheckedIn,
+                lastCheckinDay = if (signedToday) day else it.lastCheckinDay,
+                checkinClaimable = if (signedToday) false else it.checkinClaimable,
+            )
         }
         setChannelActionStatus("raccoon", summarizeChannelCheckin("raccoon"))
         return detail
@@ -816,14 +865,20 @@ class AppRepository private constructor() {
         return try {
             val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
             val status = ChannelApi.checkinStatus(fresh)
+            val day = CheckinClock.today()
             updateAccount(accountId) {
                 it.copy(
+                    // 上游说没签到就以它为准（可能是在别的设备上签的）。
                     todayCheckedIn = status.todayCheckedIn,
                     dailyCredit = if (status.dailyCredit > 0.0) status.dailyCredit else it.dailyCredit,
                     totalCredits = if (status.totalCredits > 0.0) status.totalCredits else it.totalCredits,
                     streakDays = if (status.streakDays > 0) status.streakDays else it.streakDays,
                     checkinStatus = if (status.todayCheckedIn) "今日已签" else if (status.claimable) "可领取" else if (status.active) "未签到" else "无活动",
                     checkinDetail = status.message.ifBlank { it.checkinDetail },
+                    // 记录今天的查询结果，供下一次签到直接复用。
+                    lastCheckinDay = day,
+                    checkinClaimable = status.claimable,
+                    checkinActive = status.active,
                 )
             }
             Result.success(status)

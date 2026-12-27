@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
 import com.all.yt.data.Channel
+import com.all.yt.data.isCheckedInToday
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.glass.GlassEmphasis
@@ -428,7 +429,7 @@ private fun AccountDetailSheet(
             ) {
                 SfIcon("checkmark.circle", contentDescription = null, size = 16.dp)
                 Spacer(Modifier.width(6.dp))
-                Text(if (account.todayCheckedIn) "今日已签到" else "立即签到")
+                Text(if (account.isCheckedInToday()) "今日已签到" else "立即签到")
             }
         }
         Spacer(Modifier.height(8.dp))
