@@ -75,15 +75,24 @@ class AppRepository private constructor() {
 
     private val startupQuotaRefreshStarted = AtomicBoolean(false)
     private val dataGeneration = AtomicLong(0)
-    private val refreshLocks = ConcurrentHashMap<String, Mutex>()
-    private val syncLocks = ConcurrentHashMap<String, Mutex>()
+    /** 账号表待写标记：用于合并连续的整表写入。 */
+    private val accountsDirty = AtomicBoolean(false)
+    /** 日志待写标记：用于合并连续的日志落盘。 */
+    private val logsDirty = AtomicBoolean(false)
+    /**
+     * 刷新与同步锁改为定长条纹锁。
+     *
+     * 原来的按键 Map 会随历史账号 ID 无限累积（账号删了锁还留着），且没有单项移除。
+     * 条纹锁数量固定，键再多也只会落到固定的槽位上。
+     */
+    private val refreshLocks = StripedLocks(LOCK_STRIPES)
+    private val syncLocks = StripedLocks(LOCK_STRIPES)
 
     private val _notice = MutableStateFlow("")
     val notice: StateFlow<String> = _notice.asStateFlow()
 
     private val sticky = ConcurrentHashMap<String, StickyEntry>()
     private val roundRobin = ConcurrentHashMap<String, AtomicInteger>()
-
     data class StickyEntry(val accountId: String, val expiresAt: Long)
 
     fun init(context: Context) {
@@ -426,9 +435,11 @@ class AppRepository private constructor() {
         if (candidates.isEmpty()) return null
         val s = _settings.value
         val now = System.currentTimeMillis()
-        val stickyKey = "$channel|$sessionKey"
+        // 粘滞表的 key 来自客户端传入的会话标识，长度与条目数都不可控。
+        // 截断 key 并限制条目数，避免高基数会话把进程内存吃光。
+        val stickyKey = "$channel|${sessionKey.take(STICKY_KEY_MAX_LENGTH)}"
         if (s.stickyEnabled && sessionKey.isNotBlank()) {
-            sticky.entries.removeIf { it.value.expiresAt <= now }
+            evictSticky(now)
             val entry = sticky[stickyKey]
             if (entry != null) {
                 candidates.firstOrNull { it.id == entry.accountId }?.let { return it }
@@ -442,8 +453,24 @@ class AppRepository private constructor() {
         } ?: candidates.first()
         if (s.stickyEnabled && sessionKey.isNotBlank()) {
             sticky[stickyKey] = StickyEntry(selected.id, now + s.stickyTtlMinutes * 60_000L)
+            evictSticky(now)
         }
         return selected
+    }
+
+    /**
+     * 清理过期的粘滞条目，并在条目过多时淘汰最早写入的。
+     *
+     * 只靠 TTL 不够：TTL 内可以写入无限多不同会话，所以还要有硬上限。
+     */
+    private fun evictSticky(now: Long) {
+        sticky.entries.removeIf { it.value.expiresAt <= now }
+        if (sticky.size <= STICKY_MAX_ENTRIES) return
+        val excess = sticky.size - STICKY_MAX_ENTRIES
+        sticky.entries
+            .sortedBy { it.value.expiresAt }
+            .take(excess)
+            .forEach { sticky.remove(it.key, it.value) }
     }
 
     fun candidateAccounts(channel: String, sessionKey: String): List<Account> {
@@ -476,7 +503,7 @@ class AppRepository private constructor() {
         val current = accountById(id) ?: return null
         val now = System.currentTimeMillis()
         if (current.expiresAt == 0L || current.expiresAt > now + 60_000L) return current
-        val lock = refreshLocks.getOrPut(id) { Mutex() }
+        val lock = refreshLocks.forKey(id)
         return lock.withLock {
             val latest = accountById(id) ?: return@withLock null
             val now2 = System.currentTimeMillis()
@@ -507,7 +534,7 @@ class AppRepository private constructor() {
         preferredAccountId: String? = null,
     ): Result<Int> {
         val name = Channel.fromId(channel)?.displayName ?: channel
-        val lock = syncLocks.getOrPut(channel) { Mutex() }
+        val lock = syncLocks.forKey(channel)
         return lock.withLock {
             val account = preferredAccountId?.let { accountById(it) }?.takeIf {
                 it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
@@ -1009,14 +1036,34 @@ class AppRepository private constructor() {
         prefs.edit().putString(KEY_SETTINGS, value.toJson().toString()).apply()
     }
 
+    /**
+     * 账号表写入去抖。
+     *
+     * 原来每次 [updateAccount] 都会排一个完整的序列化 + 写盘任务；连续刷新几十个账号时，
+     * 队列会堆积大量重复的整表写入。这里只保留一个待写信号，由单个协程把最新快照写下去。
+     *
+     * 标记必须在读快照之前清掉：否则写盘期间发生的更新会被当成“已在写”而丢掉。
+     */
     private fun persistAccounts() {
+        if (!accountsDirty.compareAndSet(false, true)) return
+        val generation = dataGeneration.get()
         scope.launch {
-            persistMutex.withLock {
-                runCatching {
-                    val arr = JSONArray()
-                    _accounts.value.forEach { arr.put(it.toJson(secret)) }
-                    prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
-                }.onFailure { Log.w(TAG, "persist accounts failed: ${it.message}") }
+            try {
+                persistMutex.withLock {
+                    // 先清标记再读快照：读快照之后发生的更新会看到标记为 false，
+                    // 重新排一个写任务，不会被本次写覆盖掉。
+                    accountsDirty.set(false)
+                    if (dataGeneration.get() != generation) return@withLock
+                    runCatching {
+                        val arr = JSONArray()
+                        _accounts.value.forEach { arr.put(it.toJson(secret)) }
+                        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+                    }.onFailure { Log.w(TAG, "persist accounts failed: ${it.message}") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "persist accounts failed: ${e.message}")
             }
         }
     }
@@ -1054,29 +1101,46 @@ class AppRepository private constructor() {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * 日志写入去抖。
+     *
+     * 原来每条日志都会排一个任务，把整份日志序列化后写文件并 fsync；持续请求时队列会堆积。
+     * 这里合并成单个待写信号，写入时取最新快照。
+     */
     private fun persistLogs() {
+        if (!logsDirty.compareAndSet(false, true)) return
+        val generation = dataGeneration.get()
         scope.launch {
-            logsMutex.withLock {
-                runCatching {
-                    val arr = JSONArray()
-                    _logs.value.forEach { arr.put(it.toJson()) }
-                    val file = File(appContext.filesDir, LOG_FILE)
-                    val tmp = File(appContext.filesDir, "$LOG_FILE.tmp")
-                    FileOutputStream(tmp).use { out ->
-                        out.write(arr.toString().toByteArray(Charsets.UTF_8))
-                        out.fd.sync()
-                    }
-                    try {
-                        Files.move(
-                            tmp.toPath(),
-                            file.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING,
-                            StandardCopyOption.ATOMIC_MOVE,
-                        )
-                    } catch (_: AtomicMoveNotSupportedException) {
-                        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                    }
-                }.onFailure { Log.w(TAG, "persist logs failed: ${it.message}") }
+            try {
+                logsMutex.withLock {
+                    logsDirty.set(false)
+                    // 本地数据被清除后就不该再把旧日志写回去。
+                    if (dataGeneration.get() != generation) return@withLock
+                    runCatching {
+                        val arr = JSONArray()
+                        _logs.value.forEach { arr.put(it.toJson()) }
+                        val file = File(appContext.filesDir, LOG_FILE)
+                        val tmp = File(appContext.filesDir, "$LOG_FILE.tmp")
+                        FileOutputStream(tmp).use { out ->
+                            out.write(arr.toString().toByteArray(Charsets.UTF_8))
+                            out.fd.sync()
+                        }
+                        try {
+                            Files.move(
+                                tmp.toPath(),
+                                file.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE,
+                            )
+                        } catch (_: AtomicMoveNotSupportedException) {
+                            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    }.onFailure { Log.w(TAG, "persist logs failed: ${it.message}") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "persist logs failed: ${e.message}")
             }
         }
     }
@@ -1096,8 +1160,6 @@ class AppRepository private constructor() {
                 _gatewayError.value = ""
                 sticky.clear()
                 roundRobin.clear()
-                refreshLocks.clear()
-                syncLocks.clear()
                 _settings.value = reset
                 check(prefs.edit().clear().putString(KEY_SETTINGS, reset.toJson().toString()).commit()) {
                     "无法清除本地设置"
@@ -1118,8 +1180,32 @@ class AppRepository private constructor() {
         private const val KEY_STATS = "stats"
         private const val LOG_FILE = "gateway_logs.json"
         private const val MAX_LOGS = 1000
+        /** 条纹锁槽位数：足够让不同账号并行，又不会无限增长。 */
+        private const val LOCK_STRIPES = 64
+        /** 粘滞表条目上限：超过就淘汰最早的。 */
+        private const val STICKY_MAX_ENTRIES = 512
+        /** 粘滞 key 的会话标识最长保留长度，防止超长 key 占用内存。 */
+        private const val STICKY_KEY_MAX_LENGTH = 128
         const val FALLBACK_NOTE = "内置兜底"
 
         val instance: AppRepository by lazy { AppRepository() }
+    }
+}
+
+/**
+ * 定长条纹锁：把任意字符串 key 映射到固定数量的 [Mutex] 上。
+ *
+ * 相比按 key 建 Map，条数固定、不会因为历史 key 累积而泄漏。
+ * 代价是不同 key 可能共用一把锁，但签到与模型同步都是低频操作，这个串行化可以接受。
+ */
+private class StripedLocks(private val stripes: Int) {
+    private val locks = Array(stripes) { Mutex() }
+
+    fun forKey(key: String): Mutex {
+        // 字符串散列不用 String.hashCode：它对短字符串分布不均，容易把锁挤到少数槽位。
+        var hash = 0
+        for (element in key) hash = 31 * hash + element.code
+        val index = (hash and 0x7fffffff) % locks.size
+        return locks[index]
     }
 }
