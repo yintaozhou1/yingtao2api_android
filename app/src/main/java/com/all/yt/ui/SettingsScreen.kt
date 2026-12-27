@@ -233,7 +233,7 @@ fun SettingsScreen(
                 expanded = routingExpanded,
                 onToggle = { routingExpanded = !routingExpanded },
             )
-            if (routingExpanded) {
+            AnimatedSection(expanded = routingExpanded) {
                 Spacer(Modifier.height(10.dp))
                 GlasmioCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.fillMaxWidth()) {
@@ -363,7 +363,7 @@ fun SettingsScreen(
                 expanded = logsExpanded,
                 onToggle = { logsExpanded = !logsExpanded },
             )
-            if (logsExpanded) {
+            AnimatedSection(expanded = logsExpanded) {
                 Spacer(Modifier.height(10.dp))
                 GlasmioCard(Modifier.fillMaxWidth()) {
                     GlasmioGroupedList(framed = false) {
@@ -409,7 +409,7 @@ fun SettingsScreen(
                 expanded = keepAliveExpanded,
                 onToggle = { keepAliveExpanded = !keepAliveExpanded },
             )
-            if (keepAliveExpanded) {
+            AnimatedSection(expanded = keepAliveExpanded) {
                 Spacer(Modifier.height(10.dp))
                 GlasmioCard(Modifier.fillMaxWidth()) {
                 GlasmioGroupedList(framed = false) {
@@ -477,7 +477,7 @@ fun SettingsScreen(
                 expanded = themeExpanded,
                 onToggle = { themeExpanded = !themeExpanded },
             )
-            if (themeExpanded) {
+            AnimatedSection(expanded = themeExpanded) {
                 Spacer(Modifier.height(10.dp))
                 GlasmioCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth()) {
@@ -521,7 +521,7 @@ fun SettingsScreen(
                 expanded = aboutExpanded,
                 onToggle = { aboutExpanded = !aboutExpanded },
             )
-            if (aboutExpanded) {
+            AnimatedSection(expanded = aboutExpanded) {
                 Spacer(Modifier.height(10.dp))
                 GlasmioCard(Modifier.fillMaxWidth()) {
                 GlasmioGroupedList(framed = false) {

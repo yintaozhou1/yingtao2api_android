@@ -1,6 +1,8 @@
 package com.all.yt.ui
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CornerSize
@@ -181,6 +183,10 @@ internal fun ModelsScreen(
                 val background = GlasmioTheme.colors.elevatedBackground
                 Column(
                     Modifier.fillMaxWidth().padding(top = 18.dp)
+                        // 展开/收起时卡片高度用弹性动画过渡，不再硬切。
+                        .animateContentSize(
+                            spring(dampingRatio = 0.86f, stiffness = 420f),
+                        )
                         .glasmioControlBackground(background, if (expanded) firstShape else cardShape),
                 ) {
                     Row(
@@ -219,11 +225,9 @@ internal fun ModelsScreen(
                             size = 34.dp,
                             enabled = channelModels.isNotEmpty(),
                         ) {
-                            SfIcon(
-                                systemName = if (expanded) "chevron.up" else "chevron.down",
+                            RotatingChevron(
+                                expanded = expanded,
                                 contentDescription = if (expanded) "收起${channel.displayName}模型列表" else "展开${channel.displayName}模型列表",
-                                size = 14.dp,
-                                tint = GlasmioTheme.colors.secondaryContent,
                             )
                         }
                     }
@@ -256,7 +260,11 @@ internal fun ModelsScreen(
             }
             if (expanded) {
                 // 模型行属于外层 LazyColumn；渠道展开不预先组合/测量整个目录。
-                itemsIndexed(channelModels, key = { _, model -> "model:${model.key}" }) { index, model ->
+                // animateItem 让新增的模型行淡入并从上方滑入，收起时淡出回位。
+                itemsIndexed(
+                    channelModels,
+                    key = { _, model -> "model:${model.key}" },
+                ) { index, model ->
                     val subtitle = remember(model) {
                         buildString {
                             append("ID ").append(model.modelId)
@@ -267,7 +275,16 @@ internal fun ModelsScreen(
                     }
                     val background = GlasmioTheme.colors.elevatedBackground
                     val shape = if (index == channelModels.lastIndex) lastShape else RectangleShape
-                    GlasmioGroupedList(modifier = Modifier.glasmioControlBackground(background, shape), framed = false) {
+                    GlasmioGroupedList(
+                        modifier = Modifier
+                            .animateItem(
+                                fadeInSpec = spring(dampingRatio = 0.9f, stiffness = 480f),
+                                placementSpec = spring(dampingRatio = 0.9f, stiffness = 480f),
+                                fadeOutSpec = spring(dampingRatio = 0.96f, stiffness = 560f),
+                            )
+                            .glasmioControlBackground(background, shape),
+                        framed = false,
+                    ) {
                         val result = probeResults[model.key]
                         val running = probingKey == model.key
                         ModelCatalogRow(
