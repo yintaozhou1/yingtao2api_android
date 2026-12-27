@@ -7,7 +7,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
@@ -21,6 +20,11 @@ import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
 import kotlinx.coroutines.delay
 
+/**
+ * 主页排版参考系统 App 的数据面板：
+ * 一张状态卡交代「网关是否在跑」，一张指标网格用发丝线分格呈现四个核心指标，
+ * 再用分组列表承接接入信息。指标值统一用内容色，语义色只留给状态本身。
+ */
 @Composable
 fun HomeScreen(
     entryKey: Any,
@@ -51,6 +55,7 @@ fun HomeScreen(
         models.count { it.channel in activeChannels && (!settings.whitelistOnly || it.enabled) }
     }
     val activeAccounts = remember(accounts) { accounts.count { !it.needsRelogin && !it.disabled } }
+    val palette = LocalCherryPalette.current
 
     PageList(
         entryKey = entryKey,
@@ -101,53 +106,51 @@ fun HomeScreen(
         }
 
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                GatewayUptimeCard(running, startedAt, Modifier.weight(1f))
-                StatCard(
-                    title = "成功率",
-                    value = if (stats.totalRequests > 0) formatPercent(stats.successRate) else "—",
-                    subtitle = "${stats.successRequests}/${stats.totalRequests} 次请求",
-                    modifier = Modifier.weight(1f),
-                    valueColor = LocalCherryPalette.current.green,
-                    icon = "checkmark.circle",
-                    iconTint = LocalCherryPalette.current.green,
-                )
-            }
+            SectionTitle("运行概览")
         }
 
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatCard(
-                    title = "平均首字延迟",
-                    value = if (stats.avgTtftMs > 0) formatMs(stats.avgTtftMs) else "—",
-                    subtitle = "${stats.ttftSamples} 个样本",
-                    modifier = Modifier.weight(1f),
-                    valueColor = LocalCherryPalette.current.orange,
-                    icon = "hourglass",
-                    iconTint = LocalCherryPalette.current.orange,
-                )
-                StatCard(
-                    title = "Token 总量",
-                    value = formatNumber(stats.promptTokens + stats.completionTokens),
-                    subtitle = "输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)}",
-                    modifier = Modifier.weight(1f),
-                    valueColor = LocalCherryPalette.current.purple,
-                    icon = "number",
-                    iconTint = LocalCherryPalette.current.purple,
-                )
-            }
+            MetricGrid(
+                columns = 2,
+                modifier = Modifier.fillMaxWidth(),
+                cells = listOf(
+                    { GatewayUptimeTile(running = running, startedAt = startedAt) },
+                    {
+                        MetricTile(
+                            label = "成功率",
+                            value = if (stats.totalRequests > 0) formatPercent(stats.successRate) else "—",
+                            caption = "${stats.successRequests}/${stats.totalRequests} 次请求",
+                            icon = "checkmark.circle",
+                            tint = palette.green,
+                        )
+                    },
+                    {
+                        MetricTile(
+                            label = "平均首字延迟",
+                            value = if (stats.avgTtftMs > 0) formatMs(stats.avgTtftMs) else "—",
+                            caption = "${stats.ttftSamples} 个样本",
+                            icon = "hourglass",
+                        )
+                    },
+                    {
+                        MetricTile(
+                            label = "Token 总量",
+                            value = formatNumber(stats.promptTokens + stats.completionTokens),
+                            caption = "输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)}",
+                            icon = "number",
+                        )
+                    },
+                ),
+            )
+        }
+
+        item {
+            SectionTitle("接入信息")
         }
 
         item {
             GlasmioCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "接入信息",
-                        style = IosTypography.title3,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GlasmioTheme.colors.content,
-                        modifier = Modifier.padding(start = 20.dp, top = 18.dp, end = 20.dp, bottom = 4.dp),
-                    )
                     GlasmioGroupedList(framed = false) {
                         GlasmioListRow(
                             title = "Base URL",
@@ -168,13 +171,11 @@ fun HomeScreen(
                             title = "Chat Completions",
                             subtitle = "$baseUrl/chat/completions",
                             systemName = "bubble.left.and.text.bubble.right",
-                            trailing = { CopyButton(onClick = { onCopy("Chat 端点", "$baseUrl/chat/completions", false) }) },
                         )
                         GlasmioListRow(
                             title = "Responses",
                             subtitle = "$baseUrl/responses",
                             systemName = "text.bubble",
-                            trailing = { CopyButton(onClick = { onCopy("Responses 端点", "$baseUrl/responses", false) }) },
                         )
                     }
                     GlasmioButton(
@@ -198,34 +199,32 @@ fun HomeScreen(
         }
 
         item {
+            SectionTitle("资源概况")
+        }
+
+        item {
             GlasmioCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                    Text(
-                        text = "当前接入概况",
-                        style = IosTypography.title3,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GlasmioTheme.colors.content,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        StatCard(
+                Column(Modifier.fillMaxWidth()) {
+                    GlasmioGroupedList(framed = false) {
+                        GlasmioListRow(
                             title = "已登录账号",
-                            value = activeAccounts.toString(),
-                            subtitle = "共 ${accounts.size} 个账号",
-                            modifier = Modifier.weight(1f),
+                            subtitle = if (accounts.isEmpty()) "尚未登录任何渠道账号" else "共 ${accounts.size} 个账号",
+                            systemName = "person.fill",
+                            showTopSeparator = false,
+                            detail = activeAccounts.toString(),
                         )
-                        StatCard(
+                        GlasmioListRow(
                             title = "可用模型",
-                            value = enabledModels.toString(),
-                            subtitle = "共 ${models.size} 个模型",
-                            modifier = Modifier.weight(1f),
+                            subtitle = if (models.isEmpty()) "登录后自动获取模型目录" else "共 ${models.size} 个模型",
+                            systemName = "square.stack",
+                            detail = enabledModels.toString(),
                         )
                     }
-                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = "兼容 OpenAI Chat Completions 与 Responses API；仅监听本机回环地址，不会对外网开放。",
                         style = IosTypography.footnote,
                         color = GlasmioTheme.colors.secondaryContent,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
                     )
                 }
             }
@@ -233,8 +232,9 @@ fun HomeScreen(
     }
 }
 
+/** 运行时长指标格：计时只在本网格内部自更新，不触发整页重组。 */
 @Composable
-private fun GatewayUptimeCard(running: Boolean, startedAt: Long, modifier: Modifier) {
+private fun GatewayUptimeTile(running: Boolean, startedAt: Long) {
     val uptime by produceState(gatewayUptime(running, startedAt), running, startedAt) {
         value = gatewayUptime(running, startedAt)
         while (running && startedAt > 0) {
@@ -242,15 +242,11 @@ private fun GatewayUptimeCard(running: Boolean, startedAt: Long, modifier: Modif
             value = gatewayUptime(running, startedAt)
         }
     }
-    val tint = LocalCherryPalette.current.blue
-    StatCard(
-        title = "本次运行时长",
+    MetricTile(
+        label = "本次运行时长",
         value = formatDuration(if (running) uptime else 0L),
-        subtitle = if (running) "本次已运行" else "启动后开始计时",
-        modifier = modifier,
-        valueColor = tint,
+        caption = if (running) "本次已运行" else "启动后开始计时",
         icon = "clock",
-        iconTint = tint,
     )
 }
 
