@@ -4,26 +4,43 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.icons.SfIcon
@@ -103,16 +120,43 @@ internal fun rememberParsedToken(raw: String): ParsedToken? {
 
 @Composable
 fun SectionTitle(text: String, modifier: Modifier = Modifier) {
+    // 参考系统分组列表的区段标题：小号、半粗、字距略宽，颜色降一档。
     Text(
         text = text,
-        style = IosTypography.title3,
+        style = IosTypography.footnote.copy(letterSpacing = 0.4.sp),
         fontWeight = FontWeight.SemiBold,
-        color = GlasmioTheme.colors.content,
-        modifier = modifier.padding(top = 4.dp, bottom = 2.dp),
+        color = GlasmioTheme.colors.secondaryContent,
+        modifier = modifier.padding(top = 6.dp, bottom = 0.dp),
     )
 }
 
-/** 可折叠分组的标题卡片：整卡可点，折叠时展示一行摘要，展开时箭头向上。 */
+/**
+ * 折叠分组的展开动画：高度与透明度同时过渡。
+ * 用弹性位移代替硬切换，展开时内容从标题下方推出，收起时向上收回。
+ */
+@Composable
+fun AnimatedSection(
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+            expandFrom = Alignment.Top,
+        ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+        exit = shrinkVertically(
+            animationSpec = spring(dampingRatio = 0.94f, stiffness = 520f),
+            shrinkTowards = Alignment.Top,
+        ) + fadeOut(animationSpec = tween(durationMillis = 110)),
+        modifier = modifier,
+    ) {
+        content()
+    }
+}
+
+/** 可折叠分组的标题卡片：整卡可点，折叠时展示一行摘要，箭头随展开状态旋转。 */
 @Composable
 fun CollapsibleSectionHeader(
     title: String,
@@ -146,62 +190,135 @@ fun CollapsibleSectionHeader(
                     )
                 }
             }
-            SfIcon(
-                systemName = if (expanded) "chevron.up" else "chevron.down",
+            RotatingChevron(
+                expanded = expanded,
                 contentDescription = if (expanded) "收起" else "展开",
-                size = 14.dp,
-                tint = GlasmioTheme.colors.secondaryContent,
             )
         }
     }
 }
 
+/** 折叠箭头：展开时旋转让「向下」变成「向上」，收起时反向旋回。 */
 @Composable
-fun StatCard(
-    title: String,
-    value: String,
-    subtitle: String = "",
+fun RotatingChevron(
+    expanded: Boolean,
+    contentDescription: String,
     modifier: Modifier = Modifier,
-    valueColor: Color = Color.Unspecified,
-    icon: String? = null,
-    iconTint: Color = Color.Unspecified,
+    size: Dp = 14.dp,
+    tint: Color = GlasmioTheme.colors.secondaryContent,
 ) {
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessLow),
+        label = "chevronRotation",
+    )
+    SfIcon(
+        systemName = "chevron.down",
+        contentDescription = contentDescription,
+        size = size,
+        tint = tint,
+        modifier = modifier.graphicsLayer { rotationZ = rotation },
+    )
+}
+
+/**
+ * 指标网格：一张卡片里用发丝线分隔若干指标格。
+ * 参考系统 App 的数据面板排版，数值统一用内容色，图标只作为视觉锚点，不再给每个数字上色。
+ */
+@Composable
+fun MetricGrid(
+    columns: Int,
+    modifier: Modifier = Modifier,
+    cells: List<@Composable () -> Unit>,
+) {
+    val separator = GlasmioTheme.colors.separator
     GlasmioCard(modifier = modifier) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (icon != null) {
-                    SfIcon(
-                        systemName = icon,
-                        contentDescription = null,
-                        size = 13.dp,
-                        tint = if (iconTint != Color.Unspecified) iconTint else GlasmioTheme.colors.secondaryContent,
-                    )
+        Column(Modifier.fillMaxWidth()) {
+            cells.chunked(columns).forEachIndexed { rowIndex, row ->
+                val cellCount = row.size
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            // 分隔线画在行容器上，高度就是整行高度，竖线与横线在格角处对齐。
+                            val slot = size.width / cellCount
+                            if (rowIndex > 0) {
+                                drawLine(separator, Offset(0f, 0f), Offset(size.width, 0f), 0.5.dp.toPx())
+                            }
+                            for (index in 1 until cellCount) {
+                                val x = slot * index
+                                drawLine(separator, Offset(x, 0f), Offset(x, size.height), 0.5.dp.toPx())
+                            }
+                        },
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    row.forEach { cell ->
+                        Box(Modifier.weight(1f)) { cell() }
+                    }
+                    repeat(columns - cellCount) { Box(Modifier.weight(1f)) }
                 }
-                Text(
-                    text = title,
-                    style = IosTypography.footnote,
-                    color = GlasmioTheme.colors.secondaryContent,
-                )
             }
-            Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+
+/** 指标网格里的单个指标格：图标徽标 + 标签 + 数值 + 说明。 */
+@Composable
+fun MetricTile(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String,
+    caption: String = "",
+    icon: String? = null,
+    tint: Color = Color.Unspecified,
+    valueColor: Color = Color.Unspecified,
+) {
+    val accent = if (tint != Color.Unspecified) tint else LocalCherryPalette.current.blue
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (icon != null) {
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(accent.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SfIcon(icon, contentDescription = null, size = 14.dp, tint = accent)
+                }
+            }
             Text(
-                text = value,
-                style = IosTypography.title2,
-                fontWeight = FontWeight.SemiBold,
-                color = if (valueColor != Color.Unspecified) valueColor else GlasmioTheme.colors.content,
+                text = label,
+                style = IosTypography.footnote,
+                color = GlasmioTheme.colors.secondaryContent,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (subtitle.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = subtitle,
-                    style = IosTypography.caption1,
-                    color = GlasmioTheme.colors.secondaryContent,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = value,
+            // 等宽数字：数值变化时宽度不跳，秒表与计数器读数不会左右抖动。
+            style = IosTypography.title2.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = if (valueColor != Color.Unspecified) valueColor else GlasmioTheme.colors.content,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (caption.isNotBlank()) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = caption,
+                style = IosTypography.caption1,
+                color = GlasmioTheme.colors.secondaryContent,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
