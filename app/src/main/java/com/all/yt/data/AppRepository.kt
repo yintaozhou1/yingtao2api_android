@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +20,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
@@ -124,7 +126,7 @@ class AppRepository private constructor() {
         _models.value = if (modelArr == null) emptyList() else {
             (0 until modelArr.length()).mapNotNull { i ->
                 runCatching { modelArr.optJSONObject(i)?.let { ModelInfo.fromJson(it) } }.getOrNull()
-            }
+            }.distinctBy { it.key }
         }
 
         _stats.value = prefs.getString(KEY_STATS, null)?.let { raw ->
@@ -133,7 +135,7 @@ class AppRepository private constructor() {
 
         _logs.value = loadLogs()
         pruneLogs()
-        persistSettingsNow()
+        if (settingsValue != loadedSettings) writeSettings(settingsValue)
     }
 
     /** 修正旧版本遗留的“已签到但显示签到成功 +N（余额 A → A）”数据。 */
@@ -258,7 +260,7 @@ class AppRepository private constructor() {
 
     fun removeAccount(id: String) {
         val account = accountById(id)
-        _accounts.value = _accounts.value.filterNot { it.id == id }
+        _accounts.update { accounts -> accounts.filterNot { it.id == id } }
         persistAccounts()
         if (account != null) {
             addOperationLog(
@@ -332,15 +334,19 @@ class AppRepository private constructor() {
 
     /** 返回最终生效的渠道模型数（兜底列表不会覆盖已有线上目录）。 */
     fun replaceModels(channel: String, incoming: List<ModelInfo>): Int {
-        val oldForChannel = _models.value.filter { it.channel == channel }
-        val incomingAllFallback = incoming.isNotEmpty() && incoming.all { it.billingNote == FALLBACK_NOTE }
-        val hadOnlineModels = oldForChannel.any { it.billingNote != FALLBACK_NOTE }
-        if (incomingAllFallback && hadOnlineModels) return oldForChannel.size
-        val oldEnabled = oldForChannel.associate { it.modelId to it.enabled }
-        val merged = incoming.map { it.copy(enabled = oldEnabled[it.modelId] ?: it.enabled) }
-        _models.update { current -> current.filterNot { it.channel == channel } + merged }
-        persistModels()
-        return merged.size
+        val unique = incoming.distinctBy { it.modelId }
+        val incomingAllFallback = unique.isNotEmpty() && unique.all { it.billingNote == FALLBACK_NOTE }
+        while (true) {
+            val current = _models.value
+            val oldForChannel = current.filter { it.channel == channel }
+            if (incomingAllFallback && oldForChannel.any { it.billingNote != FALLBACK_NOTE }) return oldForChannel.size
+            val oldEnabled = oldForChannel.associate { it.modelId to it.enabled }
+            val merged = unique.map { it.copy(enabled = oldEnabled[it.modelId] ?: it.enabled) }
+            if (_models.compareAndSet(current, current.filterNot { it.channel == channel } + merged)) {
+                persistModels()
+                return merged.size
+            }
+        }
     }
 
     fun addLog(log: GatewayLog) {
@@ -589,7 +595,13 @@ class AppRepository private constructor() {
             // 不再发 claim（部分渠道对已签到仍幂等返回成功码，会误显示“签到成功 +奖励”）。
             // TRAE / Raccoon 在各自 *Api 内部已先查状态，这里不重复请求。
             val statusBefore = if (account.channel != Channel.RACCOON.id && account.channel != Channel.TRAE.id) {
-                runCatching { ChannelApi.checkinStatus(fresh) }.getOrNull()
+                try {
+                    ChannelApi.checkinStatus(fresh)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             } else null
             val result = if (statusBefore?.todayCheckedIn == true) {
                 CheckinResult(
@@ -738,11 +750,17 @@ class AppRepository private constructor() {
         val account = accountById(accountId) ?: return result.message
         val before = account.quotaValue
         val beforeText = account.quotaText
-        val snapshot = runCatching { ChannelApi.fetchQuotaSnapshot(account) }.getOrNull()
+        val snapshot = try {
+            ChannelApi.fetchQuotaSnapshot(account)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         val after = snapshot?.amount ?: before
         val afterText = snapshot?.text ?: beforeText
         val delta = when {
-            result.alreadyCheckedIn -> 0.0
+            result.alreadyCheckedIn || !result.ok -> 0.0
             before > 0.0 && snapshot != null && after > before -> after - before
             result.ok && result.credit > 0.0 -> result.credit
             else -> 0.0
@@ -760,7 +778,7 @@ class AppRepository private constructor() {
                 todayCheckedIn = it.todayCheckedIn || result.ok || result.alreadyCheckedIn,
                 checkinStatus = statusLabel,
                 checkinDetail = detail,
-                dailyCredit = if (delta > 0.0) delta else if (!result.alreadyCheckedIn && result.credit > 0.0) result.credit else it.dailyCredit,
+                dailyCredit = if (delta > 0.0) delta else if (result.ok && !result.alreadyCheckedIn && result.credit > 0.0) result.credit else it.dailyCredit,
                 totalCredits = if (delta > 0.0) it.totalCredits + delta else it.totalCredits,
                 streakDays = if (result.streakDays > 0) result.streakDays else it.streakDays,
                 lastCheckinAt = if (result.ok || result.alreadyCheckedIn) now else it.lastCheckinAt,
@@ -907,7 +925,7 @@ class AppRepository private constructor() {
         }
     }
 
-    /** APK 进程冷启动时各刷新一次全部账号额度（仅首次调用生效）。 */
+    /** 进程冷启动时为可用账号各刷新一次额度。 */
     fun scheduleStartupQuotaRefresh() {
         if (!startupQuotaRefreshStarted.compareAndSet(false, true)) return
         scope.launch {
@@ -931,10 +949,6 @@ class AppRepository private constructor() {
 
     private fun persistSettings() {
         scope.launch { persistMutex.withLock { writeSettings(_settings.value) } }
-    }
-
-    private fun persistSettingsNow() {
-        writeSettings(_settings.value)
     }
 
     private fun writeSettings(value: AppSettings) {
@@ -1005,7 +1019,7 @@ class AppRepository private constructor() {
                             StandardCopyOption.REPLACE_EXISTING,
                             StandardCopyOption.ATOMIC_MOVE,
                         )
-                    } catch (_: Throwable) {
+                    } catch (_: AtomicMoveNotSupportedException) {
                         Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
                     }
                 }.onFailure { Log.w(TAG, "persist logs failed: ${it.message}") }
@@ -1013,26 +1027,33 @@ class AppRepository private constructor() {
         }
     }
 
-    fun wipeLocalData() {
-        dataGeneration.incrementAndGet()
-        _accounts.value = emptyList()
-        _models.value = emptyList()
-        _logs.value = emptyList()
-        _stats.value = GatewayStats()
-        _channelActionStatus.value = emptyMap()
-        _busy.value = emptyMap()
-        _notice.value = ""
-        _gatewayError.value = ""
-        sticky.clear()
-        roundRobin.clear()
-        refreshLocks.clear()
-        syncLocks.clear()
-        prefs.edit().clear().apply()
-        runCatching { File(appContext.filesDir, LOG_FILE).delete() }
-        runCatching { File(appContext.filesDir, "$LOG_FILE.tmp").delete() }
-        secret.clearKey()
-        _settings.value = AppSettings(localKey = randomKey())
-        persistSettingsNow()
+    suspend fun wipeLocalData() = withContext(Dispatchers.IO) {
+        persistMutex.withLock {
+            logsMutex.withLock {
+                val reset = AppSettings(localKey = randomKey())
+                dataGeneration.incrementAndGet()
+                _accounts.value = emptyList()
+                _models.value = emptyList()
+                _logs.value = emptyList()
+                _stats.value = GatewayStats()
+                _channelActionStatus.value = emptyMap()
+                _busy.value = emptyMap()
+                _notice.value = ""
+                _gatewayError.value = ""
+                sticky.clear()
+                roundRobin.clear()
+                refreshLocks.clear()
+                syncLocks.clear()
+                _settings.value = reset
+                check(prefs.edit().clear().putString(KEY_SETTINGS, reset.toJson().toString()).commit()) {
+                    "无法清除本地设置"
+                }
+                Files.deleteIfExists(File(appContext.filesDir, LOG_FILE).toPath())
+                Files.deleteIfExists(File(appContext.filesDir, "$LOG_FILE.tmp").toPath())
+                secret.clearKey()
+            }
+        }
+        Unit
     }
 
     companion object {

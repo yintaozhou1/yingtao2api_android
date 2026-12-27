@@ -55,13 +55,13 @@ private val tabs = listOf(
     TabSpec("settings", "设置", SfSymbol.Gearshape),
 )
 
+private val navigationItems = tabs.map { GlasmioTabItem(it.key, it.label, it.symbol) }
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val repo = AppRepository.instance
-            val settings by repo.settings.collectAsState()
-            CherryTheme(settings) {
+            CherryTheme {
                 GlasmioBackdropHost(
                     sampledColor = GlasmioTheme.colors.groupedBackground,
                     modifier = Modifier.fillMaxSize(),
@@ -78,16 +78,15 @@ private fun CherryRoot() {
     val repo = AppRepository.instance
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val notice by repo.notice.collectAsState()
 
     var selected by rememberSaveable { mutableStateOf("home") }
-    val stack = remember { mutableStateListOf(selected) }
+    val stack = remember(selected) { listOf(selected) }
     val scrollByTab = remember { mutableStateMapOf<String, LazyListState>() }
     val activeScroll = scrollByTab[selected]
     val navScroll = rememberGlasmioNavigationScrollState(scrollState = activeScroll, enabled = activeScroll != null)
     val backdrop = rememberLayerBackdrop()
     val motion = remember {
-        GlasmioNavHeaderMotion("home") { _, _, _ -> GlasmioNavigationOperation.Tab }
+        GlasmioNavHeaderMotion(selected) { _, _, _ -> GlasmioNavigationOperation.Tab }
     }
     val bottomSafeInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom))
     val bottomMargin = glasmioNavigationBarBottomMargin(bottomSafeInsets)
@@ -153,6 +152,8 @@ private fun CherryRoot() {
                         val claim = RaccoonApi.claimDaily(account, token, captcha, points)
                         val detail = repo.completeRaccoonDailyClaim(account.id, claim)
                         repo.postNotice(detail)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Throwable) {
                         repo.postNotice("领取失败：${e.message}")
                         repo.addOperationLog(
@@ -168,6 +169,8 @@ private fun CherryRoot() {
                     }
                 }
             }
+        } else if (result.resultCode == android.app.Activity.RESULT_OK) {
+            repo.postNotice("领取页面已重建，请重新发起 Raccoon 领取")
         }
     }
 
@@ -458,6 +461,7 @@ private fun CherryRoot() {
         }
     }
 
+    val currentBottomPadding = rememberUpdatedState(bottomPadding)
     GlasmioNavigationScaffold(
         motion = motion,
         contentBackdrop = backdrop,
@@ -468,8 +472,7 @@ private fun CherryRoot() {
                 title = spec.label,
                 scrollState = GlasmioHeaderScrollState(
                     collapseProgress = {
-                        if (listState == null) 1f
-                        else if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) 1f else 0f
+                        if (listState == null || listState.canScrollBackward) 1f else 0f
                     },
                 ),
             )
@@ -477,13 +480,9 @@ private fun CherryRoot() {
         bottomBar = {
             CompositionLocalProvider(LocalDensity provides barDensity) {
                 GlasmioNavigationBar(
-                    items = tabs.map { GlasmioTabItem(it.key, it.label, it.symbol) },
+                    items = navigationItems,
                     selectedKey = selected,
-                    onSelected = { key ->
-                        selected = key
-                        stack.clear()
-                        stack.add(key)
-                    },
+                    onSelected = { selected = it },
                     onReselect = { key ->
                         scrollByTab[key]?.let { state -> scope.launch { state.animateScrollToItem(0) } }
                     },
@@ -500,6 +499,7 @@ private fun CherryRoot() {
             }
         },
     ) { padding ->
+        val currentPadding = rememberUpdatedState(padding)
         GlasmioNavDisplay(
             backStack = stack,
             motion = motion,
@@ -510,131 +510,151 @@ private fun CherryRoot() {
             predictivePopTransitionSpec = { fadeIn() togetherWith fadeOut() },
         ) { key ->
             NavEntry(key = key, contentKey = key) {
-                // 重要：GlasmioNavDisplay 的 rememberDecoratedNavEntries 只以 backStack 为 remember key，
-                // 外层闭包里的值不会随状态更新。所有响应式状态必须在这里（NavEntry 内容内）collect，
-                // 否则设置页等页面会一直拿到旧快照（如分段控件 selected 不更新）。
-                val settings by repo.settings.collectAsState()
-                val accounts by repo.accounts.collectAsState()
-                val models by repo.models.collectAsState()
-                val logs by repo.logs.collectAsState()
-                val stats by repo.stats.collectAsState()
-                val running by repo.gatewayRunning.collectAsState()
-                val port by repo.gatewayPort.collectAsState()
-                val gatewayError by repo.gatewayError.collectAsState()
-                val gatewayStartedAt by repo.gatewayStartedAt.collectAsState()
-                val busy by repo.busy.collectAsState()
-                val channelStatus by repo.channelActionStatus.collectAsState()
-                val onScrollState: (LazyListState) -> Unit = { state -> scrollByTab[key] = state }
+                // NavEntry 会缓存内容闭包；在页面内读取最新布局参数，只订阅本页使用的状态。
+                val onScrollState: (LazyListState) -> Unit = remember(key) { { state -> scrollByTab[key] = state } }
                 when (key) {
-                    "home" -> HomeScreen(
-                        entryKey = key,
-                        padding = padding,
-                        bottomPadding = bottomPadding,
-                        onScrollState = onScrollState,
-                        navScrollConnection = navScroll.nestedScrollConnection,
-                        settings = settings,
-                        stats = stats,
-                        running = running,
-                        port = port,
-                        gatewayError = gatewayError,
-                        startedAt = gatewayStartedAt,
-                        accounts = accounts,
-                        models = models,
-                        onStart = ::startGateway,
-                        onStop = { GatewayService.stop(context) },
-                        onCopy = { label, text, sensitive -> copyToClipboard(context, label, text, sensitive) },
-                    )
-                    "gateway" -> GatewayScreen(
-                        entryKey = key,
-                        padding = padding,
-                        bottomPadding = bottomPadding,
-                        onScrollState = onScrollState,
-                        navScrollConnection = navScroll.nestedScrollConnection,
-                        accounts = accounts,
-                        busy = busy,
-                        channelStatus = channelStatus,
-                        onLogin = { channel ->
-                            context.startActivity(Intent(context, LoginActivity::class.java).putExtra(LoginActivity.EXTRA_CHANNEL, channel.id))
-                        },
-                        onImportToken = ::importToken,
-                        onSyncModels = { channel ->
-                            scope.launch {
-                                repo.syncModels(channel)
-                                    .onSuccess { repo.postNotice("模型同步完成：$it 个") }
-                                    .onFailure { repo.postNotice("模型同步失败：${it.message}") }
-                            }
-                        },
-                        onRefreshAccount = ::refreshAccount,
-                        onRefreshChannel = ::refreshChannel,
-                        onCheckin = ::checkin,
-                        onCheckinChannel = ::checkinChannel,
-                        onRaccoonClaim = ::raccoonClaim,
-                        onRaccoonDesktopGrant = ::raccoonDesktopGrant,
-                        onRemoveAccount = ::removeAccount,
-                        onToggleAutoCheckin = { id, enabled ->
-                            repo.updateAccount(id) { it.copy(autoCheckin = enabled) }
-                            val acc = repo.accountById(id)
-                            repo.addOperationLog(
-                                "/operations/accounts/auto-checkin",
-                                "自动签到：${acc?.displayLabel ?: id} ${if (enabled) "开启" else "关闭"}",
-                                channel = acc?.channel.orEmpty(),
-                                accountId = id,
-                            )
-                        },
-                        onCopy = { label, text, sensitive -> copyToClipboard(context, label, text, sensitive) },
-                    )
-                    "models" -> ModelsScreen(
-                        entryKey = key,
-                        padding = padding,
-                        bottomPadding = bottomPadding,
-                        onScrollState = onScrollState,
-                        navScrollConnection = navScroll.nestedScrollConnection,
-                        accounts = accounts,
-                        models = models,
-                        whitelistOnly = settings.whitelistOnly,
-                        onToggleWhitelist = { value -> repo.setWhitelistOnly(value) },
-                        onSetModelEnabled = { modelKey, enabled -> repo.setModelEnabled(modelKey, enabled) },
-                        onSelectAll = { channel, enabled -> repo.setAllModelsEnabled(channel, enabled) },
-                        onInvert = { channel -> repo.invertModels(channel) },
-                        onSync = { channel ->
-                            scope.launch {
-                                repo.syncModels(channel)
-                                    .onSuccess { repo.postNotice("模型同步完成：$it 个") }
-                                    .onFailure { repo.postNotice("模型同步失败：${it.message}") }
-                            }
-                        },
-                    )
-                    "logs" -> LogsScreen(
-                        entryKey = key,
-                        padding = padding,
-                        bottomPadding = bottomPadding,
-                        onScrollState = onScrollState,
-                        navScrollConnection = navScroll.nestedScrollConnection,
-                        logs = logs,
-                        loggingEnabled = settings.loggingEnabled,
-                        retentionDays = settings.logRetentionDays,
-                        onToggleLogging = { value -> repo.updateSettings { it.copy(loggingEnabled = value) } },
-                        onSetRetentionDays = { days ->
-                            repo.updateSettings { it.copy(logRetentionDays = days.coerceIn(1, 90)) }
-                            repo.pruneLogs()
-                        },
-                        onClearLogs = { repo.clearLogs() },
-                    )
-                    "settings" -> SettingsScreen(
-                        entryKey = key,
-                        padding = padding,
-                        bottomPadding = bottomPadding,
-                        onScrollState = onScrollState,
-                        navScrollConnection = navScroll.nestedScrollConnection,
-                        settings = settings,
-                        onUpdate = { transform -> repo.updateSettings(transform) },
-                        onClearLogs = { repo.clearLogs() },
-                    )
+                    "home" -> {
+                        val settings by repo.settings.collectAsState()
+                        val stats by repo.stats.collectAsState()
+                        val running by repo.gatewayRunning.collectAsState()
+                        val port by repo.gatewayPort.collectAsState()
+                        val gatewayError by repo.gatewayError.collectAsState()
+                        val startedAt by repo.gatewayStartedAt.collectAsState()
+                        val accounts by repo.accounts.collectAsState()
+                        val models by repo.models.collectAsState()
+                        HomeScreen(
+                            entryKey = key,
+                            padding = currentPadding.value,
+                            bottomPadding = currentBottomPadding.value,
+                            onScrollState = onScrollState,
+                            navScrollConnection = navScroll.nestedScrollConnection,
+                            settings = settings,
+                            stats = stats,
+                            running = running,
+                            port = port,
+                            gatewayError = gatewayError,
+                            startedAt = startedAt,
+                            accounts = accounts,
+                            models = models,
+                            onStart = ::startGateway,
+                            onStop = { GatewayService.stop(context) },
+                            onCopy = { label, text, sensitive -> copyToClipboard(context, label, text, sensitive) },
+                        )
+                    }
+                    "gateway" -> {
+                        val accounts by repo.accounts.collectAsState()
+                        val busy by repo.busy.collectAsState()
+                        val channelStatus by repo.channelActionStatus.collectAsState()
+                        GatewayScreen(
+                            entryKey = key,
+                            padding = currentPadding.value,
+                            bottomPadding = currentBottomPadding.value,
+                            onScrollState = onScrollState,
+                            navScrollConnection = navScroll.nestedScrollConnection,
+                            accounts = accounts,
+                            busy = busy,
+                            channelStatus = channelStatus,
+                            onLogin = { channel ->
+                                context.startActivity(Intent(context, LoginActivity::class.java).putExtra(LoginActivity.EXTRA_CHANNEL, channel.id))
+                            },
+                            onImportToken = ::importToken,
+                            onSyncModels = { channel ->
+                                scope.launch {
+                                    repo.syncModels(channel)
+                                        .onSuccess { repo.postNotice("模型同步完成：$it 个") }
+                                        .onFailure { repo.postNotice("模型同步失败：${it.message}") }
+                                }
+                            },
+                            onRefreshAccount = ::refreshAccount,
+                            onRefreshChannel = ::refreshChannel,
+                            onCheckin = ::checkin,
+                            onCheckinChannel = ::checkinChannel,
+                            onRaccoonClaim = ::raccoonClaim,
+                            onRaccoonDesktopGrant = ::raccoonDesktopGrant,
+                            onRemoveAccount = ::removeAccount,
+                            onToggleAutoCheckin = { id, enabled ->
+                                repo.updateAccount(id) { it.copy(autoCheckin = enabled) }
+                                val acc = repo.accountById(id)
+                                repo.addOperationLog(
+                                    "/operations/accounts/auto-checkin",
+                                    "自动签到：${acc?.displayLabel ?: id} ${if (enabled) "开启" else "关闭"}",
+                                    channel = acc?.channel.orEmpty(),
+                                    accountId = id,
+                                )
+                            },
+                            onCopy = { label, text, sensitive -> copyToClipboard(context, label, text, sensitive) },
+                        )
+                    }
+                    "models" -> {
+                        val settings by repo.settings.collectAsState()
+                        val accounts by repo.accounts.collectAsState()
+                        val models by repo.models.collectAsState()
+                        ModelsScreen(
+                            entryKey = key,
+                            padding = currentPadding.value,
+                            bottomPadding = currentBottomPadding.value,
+                            onScrollState = onScrollState,
+                            navScrollConnection = navScroll.nestedScrollConnection,
+                            accounts = accounts,
+                            models = models,
+                            whitelistOnly = settings.whitelistOnly,
+                            onToggleWhitelist = { value -> repo.setWhitelistOnly(value) },
+                            onSetModelEnabled = { modelKey, enabled -> repo.setModelEnabled(modelKey, enabled) },
+                            onSelectAll = { channel, enabled -> repo.setAllModelsEnabled(channel, enabled) },
+                            onInvert = { channel -> repo.invertModels(channel) },
+                            onSync = { channel ->
+                                scope.launch {
+                                    repo.syncModels(channel)
+                                        .onSuccess { repo.postNotice("模型同步完成：$it 个") }
+                                        .onFailure { repo.postNotice("模型同步失败：${it.message}") }
+                                }
+                            },
+                        )
+                    }
+                    "logs" -> {
+                        val settings by repo.settings.collectAsState()
+                        val logs by repo.logs.collectAsState()
+                        LogsScreen(
+                            entryKey = key,
+                            padding = currentPadding.value,
+                            bottomPadding = currentBottomPadding.value,
+                            onScrollState = onScrollState,
+                            navScrollConnection = navScroll.nestedScrollConnection,
+                            logs = logs,
+                            loggingEnabled = settings.loggingEnabled,
+                            retentionDays = settings.logRetentionDays,
+                            onToggleLogging = { value -> repo.updateSettings { it.copy(loggingEnabled = value) } },
+                            onSetRetentionDays = { days ->
+                                repo.updateSettings { it.copy(logRetentionDays = days.coerceIn(1, 90)) }
+                                repo.pruneLogs()
+                            },
+                            onClearLogs = { repo.clearLogs() },
+                        )
+                    }
+                    "settings" -> {
+                        val settings by repo.settings.collectAsState()
+                        SettingsScreen(
+                            entryKey = key,
+                            padding = currentPadding.value,
+                            bottomPadding = currentBottomPadding.value,
+                            onScrollState = onScrollState,
+                            navScrollConnection = navScroll.nestedScrollConnection,
+                            settings = settings,
+                            onUpdate = { transform -> repo.updateSettings(transform) },
+                            onClearLogs = { repo.clearLogs() },
+                        )
+                    }
                 }
             }
         }
     }
 
+    RepositoryNotice(repo)
+}
+
+@Composable
+private fun RepositoryNotice(repo: AppRepository) {
+    val notice by repo.notice.collectAsState()
     if (notice.isNotBlank()) {
         GlasmioAlertDialog(
             onDismissRequest = { repo.clearNotice() },

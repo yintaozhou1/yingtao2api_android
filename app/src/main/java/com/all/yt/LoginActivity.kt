@@ -20,7 +20,7 @@ import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
 import com.all.yt.data.AppRepository
 import com.all.yt.data.Channel
-import com.all.yt.data.TokenImport
+import com.all.yt.ui.rememberParsedToken
 import com.all.yt.net.ChannelApi
 import com.all.yt.net.LoopbackCallbackServer
 import com.all.yt.net.RaccoonLoginServer
@@ -51,9 +51,7 @@ class LoginActivity : ComponentActivity() {
             return
         }
         setContent {
-            val repo = AppRepository.instance
-            val settings by repo.settings.collectAsState()
-            CherryTheme(settings) {
+            CherryTheme {
                 GlasmioBackdropHost(
                     sampledColor = GlasmioTheme.colors.groupedBackground,
                     modifier = Modifier.fillMaxSize(),
@@ -71,7 +69,7 @@ class LoginActivity : ComponentActivity() {
 
 private fun channelLoginHint(channel: Channel): String = when (channel) {
     Channel.WORKBUDDY_CN, Channel.WORKBUDDY_INTL ->
-        "将跳转系统默认浏览器打开 WorkBuddy 授权页；授权完成后回到本应用会自动轮询并完成登录。"
+        "将跳转系统默认浏览器打开 WorkBuddy 授权页；应用会在浏览器授权期间轮询，授权完成后返回本应用。"
     Channel.TRAE ->
         "将跳转系统默认浏览器打开 TRAE 授权页；授权后浏览器会回调本机回环地址，应用自动换取令牌。"
     Channel.RACCOON ->
@@ -96,8 +94,8 @@ private fun LoginScreen(channel: Channel) {
     var loginServer by remember { mutableStateOf<RaccoonLoginServer?>(null) }
     var callbackServer by remember { mutableStateOf<LoopbackCallbackServer?>(null) }
 
-    val parsedInput = remember(tokenInput) { TokenImport.parse(tokenInput) }
-    val parsedClipboard = remember(clipboardRaw) { TokenImport.parse(clipboardRaw) }
+    val parsedInput = rememberParsedToken(tokenInput)
+    val parsedClipboard = rememberParsedToken(clipboardRaw)
 
     fun openInBrowser(url: String): Boolean {
         if (url.isBlank()) return false
@@ -183,11 +181,12 @@ private fun LoginScreen(channel: Channel) {
     LaunchedEffect(channel, attempt, browserSuspended) {
         if (browserSuspended) return@LaunchedEffect
         authUrl = ""
-        val clipboard = runCatching {
-            val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-        }.getOrDefault("")
-        if (channel != Channel.RACCOON && TokenImport.parse(clipboard)?.importable == true) clipboardRaw = clipboard.trim()
+        if (channel != Channel.RACCOON) {
+            clipboardRaw = runCatching {
+                val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                manager.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
+            }.getOrDefault("")
+        }
 
         when (channel) {
             Channel.WORKBUDDY_CN, Channel.WORKBUDDY_INTL -> {

@@ -1,12 +1,12 @@
 package com.all.yt.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -19,6 +19,7 @@ import com.all.yt.data.Channel
 import com.all.yt.data.ModelInfo
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
+import io.github.neoruaa.glasmio.core.LocalGlasmioShapes
 import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
 
@@ -38,6 +39,15 @@ fun ModelsScreen(
     onInvert: (String?) -> Unit,
     onSync: (String) -> Unit,
 ) {
+    val modelsByChannel = remember(models) { models.groupBy { it.channel } }
+    val activeAccountsByChannel = remember(accounts) {
+        accounts.filter { !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }.groupBy { it.channel }
+    }
+    var expandedChannels by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val cardShape = LocalGlasmioShapes.current.medium
+    val square = CornerSize(0.dp)
+    val firstShape = remember(cardShape) { cardShape.copy(bottomStart = square, bottomEnd = square) }
+    val lastShape = remember(cardShape) { cardShape.copy(topStart = square, topEnd = square) }
     PageList(
         entryKey = entryKey,
         title = "模型",
@@ -45,9 +55,10 @@ fun ModelsScreen(
         bottomPadding = bottomPadding,
         onScrollState = onScrollState,
         navScrollConnection = navScrollConnection,
+        itemSpacing = 0.dp,
     ) {
         item {
-            GlasmioCard(Modifier.fillMaxWidth()) {
+            GlasmioCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
                 Column(Modifier.fillMaxWidth()) {
                     GlasmioGroupedList(framed = false) {
                         GlasmioListRow(
@@ -83,7 +94,7 @@ fun ModelsScreen(
         }
 
         item {
-            GlasmioCard(Modifier.fillMaxWidth()) {
+            GlasmioCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
                 Column(Modifier.fillMaxWidth()) {
                     Text(
                         text = "已登录账号",
@@ -94,9 +105,7 @@ fun ModelsScreen(
                     )
                     GlasmioGroupedList(framed = false) {
                         Channel.entries.forEachIndexed { index, channel ->
-                            val channelAccounts = accounts.filter {
-                                it.channel == channel.id && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
-                            }
+                            val channelAccounts = activeAccountsByChannel[channel.id].orEmpty()
                             GlasmioListRow(
                                 title = channel.displayName,
                                 subtitle = if (channelAccounts.isEmpty()) "未登录" else channelAccounts.joinToString("、") { it.displayLabel },
@@ -113,21 +122,23 @@ fun ModelsScreen(
         item {
             Text(
                 text = "上游模型与倍率",
+                modifier = Modifier.padding(top = 18.dp),
                 style = IosTypography.title3,
                 fontWeight = FontWeight.SemiBold,
                 color = GlasmioTheme.colors.content,
             )
         }
 
-        items(Channel.entries.size) { index ->
-            val channel = Channel.entries[index]
-            val channelModels = models.filter { it.channel == channel.id }
-            val channelAccounts = accounts.filter {
-                it.channel == channel.id && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
-            }
-            var expanded by rememberSaveable(channel.id) { mutableStateOf(false) }
-            GlasmioCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.fillMaxWidth()) {
+        Channel.entries.forEach { channel ->
+            val channelModels = modelsByChannel[channel.id].orEmpty()
+            val hasActiveAccount = !activeAccountsByChannel[channel.id].isNullOrEmpty()
+            val expanded = channel.id in expandedChannels && channelModels.isNotEmpty()
+            item(key = "group:${channel.id}") {
+                val background = GlasmioTheme.colors.elevatedBackground
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 18.dp)
+                        .glasmioControlBackground(background, if (expanded) firstShape else cardShape),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 18.dp, end = 16.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -148,7 +159,7 @@ fun ModelsScreen(
                         GlasmioButton(
                             onClick = { onSync(channel.id) },
                             size = GlasmioButtonSize.Small,
-                            enabled = channelAccounts.isNotEmpty(),
+                            enabled = hasActiveAccount,
                         ) {
                             SfIcon("arrow.clockwise", contentDescription = null, size = 14.dp)
                             Spacer(Modifier.width(4.dp))
@@ -156,7 +167,11 @@ fun ModelsScreen(
                         }
                         Spacer(Modifier.width(2.dp))
                         GlasmioIconButton(
-                            onClick = { expanded = !expanded },
+                            onClick = {
+                                expandedChannels = ArrayList(expandedChannels).apply {
+                                    if (!remove(channel.id)) add(channel.id)
+                                }
+                            },
                             size = 34.dp,
                             enabled = channelModels.isNotEmpty(),
                         ) {
@@ -171,7 +186,7 @@ fun ModelsScreen(
 
                     if (channelModels.isEmpty()) {
                         Text(
-                            text = if (channelAccounts.isEmpty()) "登录账号后自动获取模型" else "暂无模型，点击右上角同步",
+                            text = if (!hasActiveAccount) "登录账号后自动获取模型" else "暂无模型，点击右上角同步",
                             style = IosTypography.footnote,
                             color = GlasmioTheme.colors.secondaryContent,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
@@ -192,28 +207,35 @@ fun ModelsScreen(
                                 size = GlasmioButtonSize.Small,
                             ) { Text("反选") }
                         }
-                        GlasmioGroupedList(framed = false) {
-                            channelModels.forEachIndexed { idx, model ->
-                                val subtitle = buildString {
-                                    append("ID ").append(model.modelId)
-                                    if (model.contextWindow > 0) append(" · 上下文 ").append(formatNumber(model.contextWindow.toLong()))
-                                    append(" · 倍率 ").append(model.multiplierLabel)
-                                    if (model.billingNote.isNotBlank()) append(" · ").append(model.billingNote)
-                                }
-                                GlasmioListRow(
-                                    title = model.displayName,
-                                    subtitle = subtitle,
-                                    systemName = if (model.supportsImages) "photo" else "cube",
-                                    showTopSeparator = idx > 0,
-                                    trailing = {
-                                        GlasmioSwitch(
-                                            checked = model.enabled,
-                                            onCheckedChange = { enabled -> onSetModelEnabled(model.key, enabled) },
-                                        )
-                                    },
-                                )
-                            }
+                    }
+                }
+            }
+            if (expanded) {
+                // 模型行属于外层 LazyColumn；渠道展开不预先组合/测量整个目录。
+                itemsIndexed(channelModels, key = { _, model -> "model:${model.key}" }) { index, model ->
+                    val subtitle = remember(model) {
+                        buildString {
+                            append("ID ").append(model.modelId)
+                            if (model.contextWindow > 0) append(" · 上下文 ").append(formatNumber(model.contextWindow.toLong()))
+                            append(" · 倍率 ").append(model.multiplierLabel)
+                            if (model.billingNote.isNotBlank()) append(" · ").append(model.billingNote)
                         }
+                    }
+                    val background = GlasmioTheme.colors.elevatedBackground
+                    val shape = if (index == channelModels.lastIndex) lastShape else RectangleShape
+                    GlasmioGroupedList(modifier = Modifier.glasmioControlBackground(background, shape), framed = false) {
+                        GlasmioListRow(
+                            title = model.displayName,
+                            subtitle = subtitle,
+                            systemName = if (model.supportsImages) "photo" else "cube",
+                            showTopSeparator = index > 0,
+                            trailing = {
+                                GlasmioSwitch(
+                                    checked = model.enabled,
+                                    onCheckedChange = { onSetModelEnabled(model.key, it) },
+                                )
+                            },
+                        )
                     }
                 }
             }
@@ -221,7 +243,7 @@ fun ModelsScreen(
 
         if (models.isEmpty()) {
             item {
-                GlasmioCard(Modifier.fillMaxWidth()) {
+                GlasmioCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
                     Column(Modifier.fillMaxWidth().padding(20.dp)) {
                         Text(
                             text = "还没有模型目录。先到「网关」页登录 WorkBuddy 国内/国际、TRAE 或 Raccoon，再点击同步。",

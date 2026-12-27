@@ -35,6 +35,8 @@ import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.glass.GlassEmphasis
 import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
@@ -48,6 +50,7 @@ fun SettingsScreen(
     onClearLogs: () -> Unit,
 ) {
     val repo = AppRepository.instance
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -524,9 +527,17 @@ fun SettingsScreen(
                     "清除",
                     {
                         clearConfirm = false
-                        GatewayService.stop(context)
-                        repo.wipeLocalData()
-                        repo.postNotice("本地数据已清除")
+                        scope.launch {
+                            try {
+                                GatewayService.stopAndAwait(context)
+                                repo.wipeLocalData()
+                                repo.postNotice("本地数据已清除")
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                repo.postNotice("清除本地数据失败：${e.message.orEmpty()}")
+                            }
+                        }
                     },
                     GlasmioAlertButtonRole.Destructive,
                 ),

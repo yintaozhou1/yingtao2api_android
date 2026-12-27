@@ -14,7 +14,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
 import com.all.yt.data.Channel
-import com.all.yt.data.TokenImport
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.glass.GlassEmphasis
@@ -49,7 +48,7 @@ fun GatewayScreen(
     var tokenValue by remember { mutableStateOf("") }
     var deleteConfirmId by remember { mutableStateOf<String?>(null) }
 
-    val parsedToken = remember(tokenValue) { TokenImport.parse(tokenValue) }
+    val accountsByChannel = remember(accounts) { accounts.groupBy { it.channel } }
 
     val selectedAccount = accounts.firstOrNull { it.id == selectedAccountId }
 
@@ -69,9 +68,9 @@ fun GatewayScreen(
             )
         }
 
-        items(Channel.entries.size) { index ->
+        items(Channel.entries.size, key = { Channel.entries[it].id }) { index ->
             val channel = Channel.entries[index]
-            val channelAccounts = accounts.filter { it.channel == channel.id }
+            val channelAccounts = accountsByChannel[channel.id].orEmpty()
             val refreshBusy = busy["refresh-channel:${channel.id}"]
             val checkinBusy = busy["checkin-channel:${channel.id}"]
             val cardBusy = refreshBusy ?: checkinBusy
@@ -255,6 +254,7 @@ fun GatewayScreen(
     }
 
     tokenChannel?.let { channel ->
+        val parsedToken = rememberParsedToken(tokenValue)
         GlasmioAlertDialog(
             onDismissRequest = { tokenChannel = null },
             title = "粘贴 ${channel.displayName} Token",

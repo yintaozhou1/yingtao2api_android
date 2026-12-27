@@ -40,22 +40,17 @@ fun HomeScreen(
     onStop: () -> Unit,
     onCopy: (String, String, Boolean) -> Unit,
 ) {
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(running, startedAt) {
-        while (running) {
-            now = System.currentTimeMillis()
-            delay(1000L)
-        }
-    }
-    val uptime = if (running && startedAt > 0) (now - startedAt).coerceAtLeast(0) else 0L
     val actualPort = if (running && port > 0) port else settings.gatewayPort
     val baseUrl = "http://127.0.0.1:$actualPort/v1"
     val keyText = if (settings.keyEnabled) settings.localKey else "未启用（无需密钥）"
-    val enabledModels = models.count { model ->
-        accounts.any { it.channel == model.channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() } &&
-            (!settings.whitelistOnly || model.enabled)
+    val activeChannels = remember(accounts) {
+        accounts.filter { !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }
+            .mapTo(mutableSetOf()) { it.channel }
     }
-    val activeAccounts = accounts.count { !it.needsRelogin && !it.disabled }
+    val enabledModels = remember(models, activeChannels, settings.whitelistOnly) {
+        models.count { it.channel in activeChannels && (!settings.whitelistOnly || it.enabled) }
+    }
+    val activeAccounts = remember(accounts) { accounts.count { !it.needsRelogin && !it.disabled } }
 
     PageList(
         entryKey = entryKey,
@@ -107,15 +102,7 @@ fun HomeScreen(
 
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatCard(
-                    title = "本次运行时长",
-                    value = formatDuration(uptime),
-                    subtitle = if (running) "本次已运行" else "启动后开始计时",
-                    modifier = Modifier.weight(1f),
-                    valueColor = LocalCherryPalette.current.blue,
-                    icon = "clock",
-                    iconTint = LocalCherryPalette.current.blue,
-                )
+                GatewayUptimeCard(running, startedAt, Modifier.weight(1f))
                 StatCard(
                     title = "成功率",
                     value = if (stats.totalRequests > 0) formatPercent(stats.successRate) else "—",
@@ -245,3 +232,27 @@ fun HomeScreen(
         }
     }
 }
+
+@Composable
+private fun GatewayUptimeCard(running: Boolean, startedAt: Long, modifier: Modifier) {
+    val uptime by produceState(gatewayUptime(running, startedAt), running, startedAt) {
+        value = gatewayUptime(running, startedAt)
+        while (running && startedAt > 0) {
+            delay(1000L)
+            value = gatewayUptime(running, startedAt)
+        }
+    }
+    val tint = LocalCherryPalette.current.blue
+    StatCard(
+        title = "本次运行时长",
+        value = formatDuration(if (running) uptime else 0L),
+        subtitle = if (running) "本次已运行" else "启动后开始计时",
+        modifier = modifier,
+        valueColor = tint,
+        icon = "clock",
+        iconTint = tint,
+    )
+}
+
+private fun gatewayUptime(running: Boolean, startedAt: Long): Long =
+    if (running && startedAt > 0) (System.currentTimeMillis() - startedAt).coerceAtLeast(0) else 0L

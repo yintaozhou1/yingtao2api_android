@@ -11,7 +11,10 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -29,6 +32,10 @@ import io.github.neoruaa.glasmio.scaffold.GlasmioPageTitle
 import io.github.neoruaa.glasmio.scaffold.rememberGlasmioFlingBehavior
 import io.github.neoruaa.glasmio.ui.GlasmioCard
 import io.github.neoruaa.glasmio.ui.GlasmioIconButton
+import com.all.yt.data.ParsedToken
+import com.all.yt.data.TokenImport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,10 +48,13 @@ fun PageList(
     bottomPadding: Dp,
     onScrollState: (LazyListState) -> Unit,
     navScrollConnection: NestedScrollConnection?,
+    itemSpacing: Dp = 18.dp,
     content: LazyListScope.() -> Unit,
 ) {
     val listState = rememberLazyListState()
-    SideEffect { onScrollState(listState) }
+    LaunchedEffect(listState, onScrollState) { onScrollState(listState) }
+    val scrolled = remember(listState) { derivedStateOf { listState.canScrollBackward } }
+    val blurProgress: () -> Float = remember(scrolled) { { if (scrolled.value) 1f else 0f } }
     Box(Modifier.fillMaxSize()) {
         GlasmioPageBody(
             contentPadding = PaddingValues(
@@ -54,9 +64,7 @@ fun PageList(
                 bottom = bottomPadding + 24.dp,
             ),
             scrollBarState = listState,
-            topBarBlurProgress = {
-                if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) 1f else 0f
-            },
+            topBarBlurProgress = blurProgress,
         ) { contentPadding ->
             LazyColumn(
                 state = listState,
@@ -65,7 +73,7 @@ fun PageList(
                     .consumeWindowInsets(contentPadding),
                 contentPadding = contentPadding,
                 flingBehavior = rememberGlasmioFlingBehavior(),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(itemSpacing),
             ) {
                 item {
                     Text(
@@ -81,6 +89,16 @@ fun PageList(
         }
         GlasmioPageTitle(entryKey)
     }
+}
+
+@Composable
+internal fun rememberParsedToken(raw: String): ParsedToken? {
+    // 输入变化时先失效旧结果，避免确认按钮提交上一次解析对应的凭据。
+    val result = remember(raw) { mutableStateOf<ParsedToken?>(null) }
+    LaunchedEffect(raw) {
+        if (raw.isNotBlank()) result.value = withContext(Dispatchers.Default) { TokenImport.parse(raw) }
+    }
+    return result.value
 }
 
 @Composable

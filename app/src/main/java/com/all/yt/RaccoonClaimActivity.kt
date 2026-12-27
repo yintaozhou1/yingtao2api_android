@@ -19,7 +19,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.all.yt.data.AppRepository
 import com.all.yt.ui.CherryTheme
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
@@ -35,9 +34,7 @@ class RaccoonClaimActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val repo = AppRepository.instance
-            val settings by repo.settings.collectAsState()
-            CherryTheme(settings) {
+            CherryTheme {
                 GlasmioBackdropHost(
                     sampledColor = GlasmioTheme.colors.groupedBackground,
                     modifier = Modifier.fillMaxSize(),

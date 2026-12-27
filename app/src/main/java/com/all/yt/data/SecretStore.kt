@@ -67,12 +67,10 @@ class SecretStore(@Suppress("unused") context: Context) {
 
     fun decrypt(value: String): String = decryptOrNull(value).orEmpty()
 
+    @Synchronized
     fun clearKey() {
-        try {
-            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            if (store.containsAlias(alias)) store.deleteEntry(alias)
-        } catch (_: Throwable) {
-        }
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (store.containsAlias(alias)) store.deleteEntry(alias)
     }
 
     companion object {

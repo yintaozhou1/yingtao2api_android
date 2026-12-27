@@ -147,16 +147,17 @@ object TokenImport {
     // ---- 查询串 ----
 
     private fun parseQueryString(text: String): ParsedToken? {
-        if (!text.contains("access_token=") && !text.contains("refresh_token=")) return null
+        if ('=' !in text) return null
         val query = text.substringAfter('?', text).trim().trimStart('?').substringBefore('#')
         val map = HashMap<String, Any?>()
         for (part in query.split('&')) {
             val idx = part.indexOf('=')
             if (idx <= 0) continue
-            val key = part.substring(0, idx)
+            val key = normalize(part.substring(0, idx))
             val value = runCatching { URLDecoder.decode(part.substring(idx + 1), "UTF-8") }.getOrDefault(part.substring(idx + 1))
-            map[normalize(key)] = value
+            map[key] = value
         }
+        if (map.keys.none { it in ACCESS_KEYS || it in REFRESH_KEYS }) return null
         return fromNormalizedMap(map)
     }
 

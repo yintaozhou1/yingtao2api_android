@@ -99,7 +99,7 @@
       var qr = qrcode(0, 'M');
       qr.addData(url);
       qr.make();
-      qrBox.innerHTML = qr.createSvgTag(6, 4);
+      qrBox.innerHTML = qr.createSvgTag(6);
     } catch (e) {
       qrBox.textContent = '二维码生成失败';
     }

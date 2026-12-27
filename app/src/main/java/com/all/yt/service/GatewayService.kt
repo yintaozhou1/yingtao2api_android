@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import com.all.yt.CherryApp
 import com.all.yt.MainActivity
 import com.all.yt.R
 import com.all.yt.data.AppRepository
@@ -22,9 +23,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -33,6 +37,7 @@ class GatewayService : Service() {
     private var server: GatewayServer? = null
     private var overlay: OverlayController? = null
     private var autoCheckinJob: Job? = null
+    private var startupJob: Job? = null
     private var autoCheckinDay: LocalDate? = null
     private val autoCheckinDone = HashSet<String>()
     private val autoCheckinAttemptAt = HashMap<String, Long>()
@@ -43,9 +48,9 @@ class GatewayService : Service() {
         overlay = OverlayController(this)
         createChannel()
         serviceScope.launch {
-            repo.settings.collect { settings ->
+            repo.settings.map { it.floatingWindowEnabled to it.keyEnabled }.distinctUntilChanged().collect { (floating, _) ->
                 if (server?.isRunning() == true && repo.gatewayRunning.value) {
-                    if (settings.floatingWindowEnabled) overlay?.show(repo.gatewayPort.value) else overlay?.hide()
+                    if (floating) overlay?.show(repo.gatewayPort.value) else overlay?.hide()
                     updateNotification(repo.gatewayPort.value)
                 }
             }
@@ -65,19 +70,23 @@ class GatewayService : Service() {
             }
             else -> {
                 startForegroundCompat()
-                if (!startGateway()) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                    return START_NOT_STICKY
+                startupJob?.cancel()
+                startupJob = serviceScope.launch {
+                    val ready = (application as CherryApp).startup.first { it != CherryApp.Startup.Loading }
+                    if (ready != CherryApp.Startup.Ready || !startGateway()) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(startId)
+                    } else {
+                        startAutoCheckinLoop()
+                    }
                 }
-                startAutoCheckinLoop()
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        stopGateway()
+        stopGateway(clearError = false)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -132,13 +141,15 @@ class GatewayService : Service() {
         return started
     }
 
-    private fun stopGateway() {
+    private fun stopGateway(clearError: Boolean = true) {
+        startupJob?.cancel()
+        startupJob = null
         server?.stop()
         server = null
         overlay?.hide()
         autoCheckinJob?.cancel()
         autoCheckinJob = null
-        repo.setGatewayState(false, 0, "")
+        if (clearError) repo.setGatewayState(false, 0, "")
     }
 
     private fun createChannel() {
@@ -215,7 +226,10 @@ class GatewayService : Service() {
                             val lastAttempt = autoCheckinAttemptAt[account.id] ?: 0L
                             if (nowMs - lastAttempt < 10 * 60_000L) continue
                             autoCheckinAttemptAt[account.id] = nowMs
-                            if (repo.checkin(account.id).isSuccess) autoCheckinDone.add(account.id)
+                            val result = repo.checkin(account.id).getOrNull()
+                            if (result != null && !result.needsCaptcha && (result.ok || result.alreadyCheckedIn)) {
+                                autoCheckinDone.add(account.id)
+                            }
                         }
                     }
                 }
@@ -239,6 +253,14 @@ class GatewayService : Service() {
         fun stop(context: Context) {
             val intent = Intent(context, GatewayService::class.java).setAction(ACTION_STOP)
             runCatching { context.startService(intent) }
+        }
+
+        suspend fun stopAndAwait(context: Context) {
+            val repo = AppRepository.instance
+            context.stopService(Intent(context, GatewayService::class.java))
+            check(withTimeoutOrNull(5_000L) { repo.gatewayRunning.first { !it }; true } == true) {
+                "等待网关停止超时"
+            }
         }
 
         fun refreshOverlay(context: Context) {
