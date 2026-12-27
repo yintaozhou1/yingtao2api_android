@@ -44,9 +44,10 @@ class GatewayServer(
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
+    private val socketLock = Any()
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val pool = ThreadPoolExecutor(
-        2,
+        4,
         16,
         60L,
         TimeUnit.SECONDS,
@@ -62,12 +63,12 @@ class GatewayServer(
         if (running.get()) return true
         try {
             val socket = ServerSocket()
+            serverSocket = socket
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort))
-            serverSocket = socket
             running.set(true)
+            Thread({ acceptLoop(socket) }, "cherry-gateway-accept").apply { isDaemon = true }.start()
             onState(true, socket.localPort, "")
-            pool.execute { acceptLoop(socket) }
             return true
         } catch (e: Throwable) {
             running.set(false)
@@ -82,8 +83,10 @@ class GatewayServer(
         if (!running.getAndSet(false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
-        activeSockets.forEach { runCatching { it.close() } }
-        activeSockets.clear()
+        synchronized(socketLock) {
+            activeSockets.forEach { runCatching { it.close() } }
+            activeSockets.clear()
+        }
         pool.shutdownNow()
         onState(false, 0, "")
     }
@@ -92,7 +95,13 @@ class GatewayServer(
         while (running.get()) {
             try {
                 val client = socket.accept()
-                activeSockets.add(client)
+                synchronized(socketLock) {
+                    if (!running.get()) {
+                        client.close()
+                        return
+                    }
+                    activeSockets.add(client)
+                }
                 try {
                     pool.execute { handleClient(client) }
                 } catch (_: RejectedExecutionException) {
@@ -810,7 +819,8 @@ class GatewayServer(
                     .put("arguments", call.arguments),
             )
         }
-        val incomplete = result.finishReason == "length"
+        val incompleteReason = responsesIncompleteReason(result.finishReason)
+        val incomplete = incompleteReason != null
         val obj = JSONObject()
             .put("id", responseId)
             .put("object", "response")
@@ -818,7 +828,7 @@ class GatewayServer(
             .put("status", if (incomplete) "incomplete" else "completed")
             .put("background", false)
             .put("error", JSONObject.NULL)
-            .put("incomplete_details", if (incomplete) JSONObject().put("reason", "max_output_tokens") else JSONObject.NULL)
+            .put("incomplete_details", if (incomplete) JSONObject().put("reason", incompleteReason) else JSONObject.NULL)
             .put("instructions", requestBody.opt("instructions") ?: JSONObject.NULL)
             .put("max_output_tokens", requestBody.opt("max_output_tokens") ?: JSONObject.NULL)
             .put("model", model)
@@ -1020,6 +1030,20 @@ class GatewayServer(
                     ),
                 )
             }
+            val existingToolIds = toolItems.values.map { it.callId }.toSet()
+            var nextToolIndex = (toolItems.keys.maxOrNull() ?: -1) + 1
+            result.toolCalls.forEach { call ->
+                if (call.id !in existingToolIds) {
+                    onDelta(
+                        ChatDelta(
+                            toolCallIndex = nextToolIndex++,
+                            toolCallId = call.id,
+                            toolCallName = call.name,
+                            toolArgumentsDelta = call.arguments,
+                        ),
+                    )
+                }
+            }
             toolItems.toSortedMap().values.forEach { item ->
                 event(
                     "response.function_call_arguments.done",
@@ -1039,23 +1063,10 @@ class GatewayServer(
                     ),
                 )
             }
-            val existingToolIds = toolItems.values.map { it.callId }.toSet()
-            var nextToolIndex = (toolItems.keys.maxOrNull() ?: -1) + 1
-            result.toolCalls.forEach { call ->
-                if (call.id !in existingToolIds) {
-                    onDelta(
-                        ChatDelta(
-                            toolCallIndex = nextToolIndex++,
-                            toolCallId = call.id,
-                            toolCallName = call.name,
-                            toolArgumentsDelta = call.arguments,
-                        ),
-                    )
-                }
-            }
             val finalResponse = buildResponseObject(responseId, model, createdAt, result, requestBody)
                 .put("output", outputItems())
-            event("response.completed", JSONObject().put("response", finalResponse))
+            val terminal = if (finalResponse.optString("status") == "incomplete") "response.incomplete" else "response.completed"
+            event(terminal, JSONObject().put("response", finalResponse))
         }
 
         fun fail(message: String) {
@@ -1422,4 +1433,10 @@ class GatewayServer(
         private const val MAX_HEADER_LINE = 16 * 1024
         private const val MAX_HEADERS = 128
     }
+}
+
+internal fun responsesIncompleteReason(finishReason: String): String? = when (finishReason) {
+    "length" -> "max_output_tokens"
+    "content_filter" -> "content_filter"
+    else -> null
 }

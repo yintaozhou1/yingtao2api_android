@@ -17,7 +17,7 @@ internal object TraeUsage {
         return when (val value = source.opt(key)) {
             null -> null
             is Number -> value.toDouble()
-                .takeIf { it.isFinite() && it >= 0 }
+                .takeIf { it.isFinite() && it >= 0 && it % 1.0 == 0.0 }
                 ?.toLong()
                 ?.coerceAtMost(Int.MAX_VALUE.toLong())
                 ?.toInt()
@@ -33,6 +33,7 @@ internal object TraeUsage {
         val known = listOf(
             "prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
             "cache_read_input_tokens", "cache_creation_input_tokens", "reasoning_tokens",
+            "cache_read_tokens", "prompt_cache_hit_tokens", "cached_tokens", "cache_write_tokens",
             "prompt_tokens_details", "input_tokens_details", "completion_tokens_details", "output_tokens_details",
         )
         if (known.none { u.has(it) && !u.isNull(it) }) return null

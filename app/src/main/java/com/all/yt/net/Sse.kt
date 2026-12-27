@@ -17,6 +17,7 @@ class OpenAiSseAccumulator(
     private var usage = TokenUsage()
     private var sawUsage = false
     private var sawDone = false
+    val isTerminal: Boolean get() = sawDone || errorMessage != null
     private var firstDeltaAt = 0L
     var sawAnyFrame = false
         private set
@@ -31,7 +32,7 @@ class OpenAiSseAccumulator(
 
     fun feed(rawData: String) {
         val data = rawData.trim()
-        if (data.isEmpty()) return
+        if (data.isEmpty() || isTerminal) return
         if (data == "[DONE]") {
             sawDone = true
             return
@@ -110,7 +111,7 @@ class OpenAiSseAccumulator(
         val effectiveFinish = finishReason ?: if (calls.isNotEmpty()) "tool_calls" else "stop"
         val effectiveUsage = if (sawUsage) usage else TokenUsage(cacheUnknown = true)
         val terminated = finishReason != null || sawDone
-        val completed = errorMessage == null && (terminated || (!sawAnyFrame && text.isEmpty() && reasoning.isEmpty() && calls.isEmpty()))
+        val completed = errorMessage == null && sawAnyFrame && terminated
         val error = errorMessage ?: if (!completed) "上游 SSE 提前结束（未收到 finish_reason/[DONE]）" else ""
         return ChatResult(
             ok = completed,
@@ -187,22 +188,25 @@ class OpenAiSseAccumulator(
 }
 
 object SseReader {
-    /** Reads complete SSE frames (multi-line `data:` joined by `\\n`) and forwards each frame's data. */
-    fun read(connection: HttpURLConnection, onData: (String) -> Unit) {
+    /** Delivers SSE frames, joining data lines with a newline. Return false to stop reading. */
+    fun read(connection: HttpURLConnection, onData: (String) -> Boolean) {
+        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader -> read(reader, onData) }
+    }
+
+    internal fun read(reader: java.io.BufferedReader, onData: (String) -> Boolean) {
         val dataLines = ArrayList<String>()
-        fun dispatch() {
-            if (dataLines.isEmpty()) return
-            onData(dataLines.joinToString("\n"))
+        fun dispatch(): Boolean {
+            if (dataLines.isEmpty()) return true
+            val data = dataLines.joinToString("\n")
             dataLines.clear()
+            return onData(data)
         }
-        Http.readLines(connection) { raw ->
-            val line = raw.trimEnd('\r')
+        while (true) {
+            val line = reader.readLine() ?: break
             when {
-                line.isEmpty() -> dispatch()
-                line.startsWith(":") -> Unit
-                line.startsWith("data:") -> dataLines.add(
-                    line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it },
-                )
+                line.isEmpty() -> if (!dispatch()) return
+                line.startsWith("data:") -> dataLines.add(line.removePrefix("data:").removePrefix(" "))
+                line == "data" -> dataLines.add("")
             }
         }
         dispatch()

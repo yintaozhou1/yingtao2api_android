@@ -251,7 +251,10 @@ object RaccoonApi {
         )
         val accumulator = OpenAiSseAccumulator(onDelta)
         Http.withConnection(connection) {
-            SseReader.read(connection) { accumulator.feed(it) }
+            SseReader.read(connection) { frame ->
+                accumulator.feed(frame)
+                !accumulator.isTerminal
+            }
         }
         val result = accumulator.result(started, account.channel, model.modelId, account.id)
         if (!accumulator.sawAnyFrame) return result.copy(ok = false, error = "Raccoon 上游返回空响应", statusCode = 502)

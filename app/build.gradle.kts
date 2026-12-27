@@ -64,8 +64,7 @@ kotlin {
 
 dependencies {
     implementation("io.github.neoruaa.glasmio:glasmio-scaffold:0.1.7")
-    implementation("io.github.neoruaa.glasmio:glasmio-preference:0.1.7")
     implementation("androidx.activity:activity-compose:1.13.0")
-    implementation("androidx.compose.ui:ui-tooling-preview:1.12.1")
-    debugImplementation("androidx.compose.ui:ui-tooling:1.12.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
