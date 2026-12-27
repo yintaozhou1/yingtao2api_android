@@ -42,7 +42,6 @@ data class Account(
     val lastUsedAt: Long = 0L,
     val disabled: Boolean = false,
     val needsRelogin: Boolean = false,
-    val autoCheckin: Boolean = false,
     val checkinStatus: String = "",
     val checkinDetail: String = "",
     val totalCredits: Double = 0.0,
@@ -100,7 +99,6 @@ data class Account(
         put("lastUsedAt", lastUsedAt)
         put("disabled", disabled)
         put("needsRelogin", needsRelogin)
-        put("autoCheckin", autoCheckin)
         put("checkinStatus", checkinStatus)
         put("checkinDetail", checkinDetail)
         put("totalCredits", totalCredits)
@@ -147,7 +145,6 @@ data class Account(
                 lastUsedAt = obj.optLong("lastUsedAt", 0L),
                 disabled = obj.optBoolean("disabled", false),
                 needsRelogin = obj.optBoolean("needsRelogin", false) || (accessRaw.isNotBlank() && access == null),
-                autoCheckin = obj.optBoolean("autoCheckin", false),
                 checkinStatus = obj.optString("checkinStatus"),
                 checkinDetail = obj.optString("checkinDetail"),
                 totalCredits = obj.optDouble("totalCredits", 0.0).takeIf { it.isFinite() } ?: 0.0,
@@ -265,7 +262,6 @@ data class AppSettings(
     val responseCacheMaxEntries: Int = 64,
     val requestTimeoutSeconds: Int = 120,
     val maxRetries: Int = 3,
-    val autoCheckinEnabled: Boolean = false,
     val floatingWindowEnabled: Boolean = false,
     val whitelistOnly: Boolean = true,
     val fallbackModelsEnabled: Boolean = true,
@@ -287,7 +283,6 @@ data class AppSettings(
         put("responseCacheMaxEntries", responseCacheMaxEntries)
         put("requestTimeoutSeconds", requestTimeoutSeconds)
         put("maxRetries", maxRetries)
-        put("autoCheckinEnabled", autoCheckinEnabled)
         put("floatingWindowEnabled", floatingWindowEnabled)
         put("whitelistOnly", whitelistOnly)
         put("fallbackModelsEnabled", fallbackModelsEnabled)
@@ -311,7 +306,6 @@ data class AppSettings(
             responseCacheMaxEntries = obj.optInt("responseCacheMaxEntries", 64).coerceIn(1, 512),
             requestTimeoutSeconds = obj.optInt("requestTimeoutSeconds", 120).coerceIn(10, 600),
             maxRetries = obj.optInt("maxRetries", 3).coerceIn(0, 6),
-            autoCheckinEnabled = obj.optBoolean("autoCheckinEnabled", false),
             floatingWindowEnabled = obj.optBoolean("floatingWindowEnabled", false),
             whitelistOnly = obj.optBoolean("whitelistOnly", true),
             fallbackModelsEnabled = obj.optBoolean("fallbackModelsEnabled", true),

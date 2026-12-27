@@ -167,7 +167,7 @@ app/src/main/java/com/all/yt/
   RaccoonClaimActivity.kt      Raccoon 滑块验证 WebView
   data/                        数据模型、Keystore 加密、Token 识别、状态仓库
   net/                         HTTP/SSE、四渠道协议、本地网关、本地回调服务
-  service/                     前台服务、通知、自动签到、悬浮窗
+  service/                     前台服务、通知、悬浮窗
   ui/                          Glasmio 页面与组件
 app/src/main/assets/           二维码库、Raccoon 登录/滑块页、TRAE v5 模板
 app/src/main/jniLibs/          预编译 Glasmio JNI 库（arm64-v8a）

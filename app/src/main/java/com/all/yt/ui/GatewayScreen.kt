@@ -41,7 +41,6 @@ fun GatewayScreen(
     onRaccoonClaim: (Account) -> Unit,
     onRaccoonDesktopGrant: (Account) -> Unit,
     onRemoveAccount: (String) -> Unit,
-    onToggleAutoCheckin: (String, Boolean) -> Unit,
     onCopy: (String, String, Boolean) -> Unit,
 ) {
     var selectedAccountId by remember { mutableStateOf<String?>(null) }
@@ -248,7 +247,6 @@ fun GatewayScreen(
             onCheckin = { onCheckin(selectedAccount.id) },
             onRaccoonClaim = { onRaccoonClaim(selectedAccount) },
             onRaccoonDesktopGrant = { onRaccoonDesktopGrant(selectedAccount) },
-            onToggleAutoCheckin = { enabled -> onToggleAutoCheckin(selectedAccount.id, enabled) },
             onDelete = { deleteConfirmId = selectedAccount.id },
             onCopy = onCopy,
         )
@@ -322,7 +320,6 @@ private fun AccountDetailSheet(
     onCheckin: () -> Unit,
     onRaccoonClaim: () -> Unit,
     onRaccoonDesktopGrant: () -> Unit,
-    onToggleAutoCheckin: (Boolean) -> Unit,
     onDelete: () -> Unit,
     onCopy: (String, String, Boolean) -> Unit,
 ) {
@@ -365,16 +362,6 @@ private fun AccountDetailSheet(
                     title = "积分",
                     subtitle = "每日 ${account.dailyCredit.toInt()} · 累计 ${account.totalCredits.toInt()} · 连续 ${account.streakDays} 天",
                     systemName = "star.fill",
-                )
-            }
-            if (account.channel != Channel.RACCOON.id) {
-                GlasmioListRow(
-                    title = "自动签到",
-                    subtitle = "每天 10:05 后由前台服务自动执行",
-                    systemName = "clock.arrow.circlepath",
-                    trailing = {
-                        GlasmioSwitch(checked = account.autoCheckin, onCheckedChange = onToggleAutoCheckin)
-                    },
                 )
             }
         }

@@ -402,10 +402,7 @@ fun SettingsScreen(
         item {
             CollapsibleSectionHeader(
                 title = "Android 保活与悬浮窗",
-                summary = buildString {
-                    append(if (settings.floatingWindowEnabled) "悬浮窗开" else "悬浮窗关")
-                    if (settings.autoCheckinEnabled) append(" · 自动签到开")
-                },
+                summary = if (settings.floatingWindowEnabled) "悬浮窗开" else "悬浮窗关",
                 expanded = keepAliveExpanded,
                 onToggle = { keepAliveExpanded = !keepAliveExpanded },
             )
@@ -458,12 +455,6 @@ fun SettingsScreen(
                                 },
                             )
                         },
-                    )
-                    GlasmioListRow(
-                        title = "自动签到",
-                        subtitle = "前台服务运行时，每天 10:05 后自动执行已开启自动签到的账号",
-                        systemName = "calendar",
-                        trailing = { GlasmioSwitch(checked = settings.autoCheckinEnabled, onCheckedChange = { v -> onUpdate { it.copy(autoCheckinEnabled = v) } }) },
                     )
                 }
                 }

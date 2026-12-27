@@ -231,7 +231,6 @@ class AppRepository private constructor() {
             val merged = account.copy(
                 id = existing.id,
                 createdAt = existing.createdAt,
-                autoCheckin = existing.autoCheckin,
                 disabled = existing.disabled || account.disabled,
                 lastUsedAt = maxOf(account.lastUsedAt, existing.lastUsedAt),
                 useCount = maxOf(account.useCount, existing.useCount),

@@ -15,32 +15,23 @@ import com.all.yt.CherryApp
 import com.all.yt.MainActivity
 import com.all.yt.R
 import com.all.yt.data.AppRepository
-import com.all.yt.data.Channel
 import com.all.yt.net.GatewayServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.time.LocalDate
-import java.time.LocalTime
 
 class GatewayService : Service() {
     private val repo = AppRepository.instance
     private var server: GatewayServer? = null
     private var overlay: OverlayController? = null
-    private var autoCheckinJob: Job? = null
     private var startupJob: Job? = null
-    private var autoCheckinDay: LocalDate? = null
-    private val autoCheckinDone = HashSet<String>()
-    private val autoCheckinAttemptAt = HashMap<String, Long>()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
@@ -76,8 +67,6 @@ class GatewayService : Service() {
                     if (ready != CherryApp.Startup.Ready || !startGateway()) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf(startId)
-                    } else {
-                        startAutoCheckinLoop()
                     }
                 }
             }
@@ -147,8 +136,6 @@ class GatewayService : Service() {
         server?.stop()
         server = null
         overlay?.hide()
-        autoCheckinJob?.cancel()
-        autoCheckinJob = null
         if (clearError) repo.setGatewayState(false, 0, "")
     }
 
@@ -200,42 +187,6 @@ class GatewayService : Service() {
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_stat_gateway), "停止", stopIntent).build())
         return builder.build()
-    }
-
-    private fun startAutoCheckinLoop() {
-        if (autoCheckinJob?.isActive == true) return
-        autoCheckinJob = serviceScope.launch {
-            while (isActive) {
-                val settings = repo.settings.value
-                if (settings.autoCheckinEnabled) {
-                    val now = LocalTime.now()
-                    val today = LocalDate.now()
-                    if (now.hour > 10 || (now.hour == 10 && now.minute >= 5)) {
-                        if (autoCheckinDay != today) {
-                            autoCheckinDay = today
-                            autoCheckinDone.clear()
-                            autoCheckinAttemptAt.clear()
-                        }
-                        // Raccoon 每日领取需要用户完成滑块验证，自动签到跳过它（仅在网关页手动领取）。
-                        val due = repo.accounts.value.filter {
-                            it.autoCheckin && !it.needsRelogin && !it.disabled && it.channel != Channel.RACCOON.id
-                        }
-                        val nowMs = System.currentTimeMillis()
-                        for (account in due) {
-                            if (account.id in autoCheckinDone) continue
-                            val lastAttempt = autoCheckinAttemptAt[account.id] ?: 0L
-                            if (nowMs - lastAttempt < 10 * 60_000L) continue
-                            autoCheckinAttemptAt[account.id] = nowMs
-                            val result = repo.checkin(account.id).getOrNull()
-                            if (result != null && !result.needsCaptcha && (result.ok || result.alreadyCheckedIn)) {
-                                autoCheckinDone.add(account.id)
-                            }
-                        }
-                    }
-                }
-                delay(60_000L)
-            }
-        }
     }
 
     companion object {

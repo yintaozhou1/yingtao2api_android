@@ -597,16 +597,6 @@ private fun CherryRoot() {
                             onRaccoonClaim = ::raccoonClaim,
                             onRaccoonDesktopGrant = ::raccoonDesktopGrant,
                             onRemoveAccount = ::removeAccount,
-                            onToggleAutoCheckin = { id, enabled ->
-                                repo.updateAccount(id) { it.copy(autoCheckin = enabled) }
-                                val acc = repo.accountById(id)
-                                repo.addOperationLog(
-                                    "/operations/accounts/auto-checkin",
-                                    "自动签到：${acc?.displayLabel ?: id} ${if (enabled) "开启" else "关闭"}",
-                                    channel = acc?.channel.orEmpty(),
-                                    accountId = id,
-                                )
-                            },
                             onCopy = { label, text, sensitive -> copyToClipboard(context, label, text, sensitive) },
                         )
                     }
