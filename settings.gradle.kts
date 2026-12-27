@@ -17,6 +17,6 @@ dependencyResolutionManagement {
 rootProject.name = "CherryGateway"
 include(":app")
 
-// Glasmio is vendored unchanged under third_party/glasmio and consumed as a
-// composite build. No other Android UI component library is used by the app.
+// Use the vendored Glasmio composite build. Native packaging adaptations are
+// documented in THIRD_PARTY_NOTICES.md.
 includeBuild("third_party/glasmio")

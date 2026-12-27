@@ -53,7 +53,7 @@ Token 粘贴支持凭据 JSON（含嵌套字段）、查询串、多行 `key: va
 | 架构 | `arm64-v8a` |
 | 目标 / 编译 SDK | `targetSdk 37` / `compileSdk 37.1` |
 | 签名 | APK Signature Scheme v3（v1 / v2 / v4 关闭） |
-| 界面 | Glasmio 0.1.7（不依赖其他 UI 库） |
+| 界面 | Glasmio 0.1.7（不额外引入 UI 组件库） |
 
 ## 4. 正式版下载
 
@@ -65,20 +65,18 @@ Token 粘贴支持凭据 JSON（含嵌套字段）、查询串、多行 `key: va
 
 ## 5. 构建
 
-需要 JDK 21、Android SDK（`platforms;android-37.1`、`build-tools;37.0.0`）与 Gradle Wrapper 9.6.0。无需 NDK/CMake，Glasmio 的 JNI 使用预编译库 `app/src/main/jniLibs/arm64-v8a/libglasmio_liquid_menu_sdf.so`。
+需要 JDK 21、Python 3（构建时生成图标资源）、Android SDK（`platforms;android-37.1`、`build-tools;37.0.0`）与 Gradle Wrapper 9.6.0。无需 NDK/CMake，Glasmio 的 JNI 使用预编译库 `app/src/main/jniLibs/arm64-v8a/libglasmio_liquid_menu_sdf.so`。
 
 ```bash
 export JAVA_HOME=/path/to/jdk-21
 export ANDROID_HOME=/path/to/android-sdk
 export PATH="$JAVA_HOME/bin:$PATH"
-export JAVA_TOOL_OPTIONS="-XX:-UsePerfData -Djdk.lang.Process.launchMechanism=FORK"
-
-./gradlew :app:assembleDebug \
-  -Pandroid.aapt2FromMavenOverride="$ANDROID_HOME/build-tools/37.0.0/aapt2" \
-  --no-daemon
+./gradlew :app:assembleDebug
 ```
 
-- 离线构建可追加 `--offline`。
+- 离线构建可追加 `--offline`（需要已缓存依赖）。
+- ARM64 容器若不能运行 AGP 自带 AAPT2，可追加 `-Pandroid.aapt2FromMavenOverride="$ANDROID_HOME/build-tools/37.0.0/aapt2"`，指向本机可运行的 AAPT2。
+- 本地回归测试：`./gradlew :app:testDebugUnitTest`。
 - Release 构建：`./gradlew :app:assembleRelease`（启用 R8）。
 - 输出路径：`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/release/app-release-unsigned.apk`。
 - 自行分发时，请对 APK 执行 16 KB 页对齐（`zipalign -P 16 4`）并仅使用 v3 签名。
