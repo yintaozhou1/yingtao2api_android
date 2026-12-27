@@ -44,8 +44,8 @@ class RaccoonLoginServer(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        val socket = ServerSocket()
         try {
-            val socket = ServerSocket()
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
             serverSocket = socket
@@ -54,7 +54,8 @@ class RaccoonLoginServer(
             pool.execute { acceptLoop(socket) }
         } catch (e: Throwable) {
             running.set(false)
-            runCatching { serverSocket?.close() }
+            // 绑定或启动失败时必须把本地 socket 关掉，否则会泄漏文件描述符。
+            runCatching { socket.close() }
             serverSocket = null
             pool.shutdownNow()
             throw e

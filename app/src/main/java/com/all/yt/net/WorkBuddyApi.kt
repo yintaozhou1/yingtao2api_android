@@ -310,15 +310,14 @@ object WorkBuddyApi {
         val started = System.currentTimeMillis()
         val headers = chatHeaders(account, model.modelId)
         val body = buildChatBody(model, request, p)
-        val connection = Http.openSse(
+        val accumulator = OpenAiSseAccumulator(onDelta)
+        Http.withSse(
             "${p.endpoint}$CHAT_PATH",
             headers,
             body.toString(),
             15_000,
             readTimeoutMs = timeoutMs,
-        )
-        val accumulator = OpenAiSseAccumulator(onDelta)
-        Http.withConnection(connection) {
+        ) { connection ->
             SseReader.read(connection) { frame ->
                 accumulator.feed(frame)
                 !accumulator.isTerminal

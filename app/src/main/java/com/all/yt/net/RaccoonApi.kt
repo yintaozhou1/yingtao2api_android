@@ -242,15 +242,14 @@ object RaccoonApi {
             "User-Agent" to PRODUCT_UA,
         )
         val body = buildChatBody(model, request)
-        val connection = Http.openSse(
+        val accumulator = OpenAiSseAccumulator(onDelta)
+        Http.withSse(
             "$HOST$LLM_PREFIX/chat/completions",
             headers,
             body.toString(),
             15_000,
             readTimeoutMs = timeoutMs,
-        )
-        val accumulator = OpenAiSseAccumulator(onDelta)
-        Http.withConnection(connection) {
+        ) { connection ->
             SseReader.read(connection) { frame ->
                 accumulator.feed(frame)
                 !accumulator.isTerminal

@@ -80,15 +80,26 @@ object Http {
         readTimeoutMs,
     )
 
-    fun openSse(
+    /**
+     * 打开 SSE 连接并交给 [block] 读取，连接生命周期由本函数统一管理。
+     *
+     * 原来的写法是「openSse 拿到连接 → withConnection 读取」两步，中间存在一个窗口：
+     * 连接已经创建但协程还没进入读块就被取消，连接就没人负责关闭。
+     * 这里把创建、读取、断开收在同一个 try/finally 里，取消时也能走到 finally。
+     */
+    suspend fun <T> withSse(
         url: String,
         headers: Map<String, String>,
         body: String,
         connectTimeoutMs: Int = 15_000,
         readTimeoutMs: Int = 120_000,
-    ): HttpURLConnection {
+        block: (HttpURLConnection) -> T,
+    ): T = withContext(Dispatchers.IO) {
         val connection = URL(url).openConnection() as HttpURLConnection
         var handedOff = false
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { connection.disconnect() }
+        }
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = connectTimeoutMs
@@ -109,19 +120,7 @@ object Http {
                 throw ApiException(code, error, "上游 HTTP $code")
             }
             handedOff = true
-            return connection
-        } finally {
-            if (!handedOff) runCatching { connection.disconnect() }
-        }
-    }
-
-    /** Runs a blocking stream read and disconnects the connection on coroutine cancellation or completion. */
-    suspend fun <T> withConnection(connection: HttpURLConnection, block: () -> T): T = withContext(Dispatchers.IO) {
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { connection.disconnect() }
-        }
-        try {
-            block()
+            block(connection)
         } finally {
             cancelHandle?.dispose()
             runCatching { connection.disconnect() }

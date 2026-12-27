@@ -174,10 +174,17 @@ class LoopbackCallbackServer(
             } catch (_: Throwable) {
                 runCatching { first.close() }
             }
+            // 退回到随机端口时如果绑定也失败，必须把 socket 关掉，
+            // 否则会泄漏一个文件描述符。
             val fallback = ServerSocket()
-            fallback.reuseAddress = true
-            fallback.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
-            return fallback
+            try {
+                fallback.reuseAddress = true
+                fallback.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+                return fallback
+            } catch (e: Throwable) {
+                runCatching { fallback.close() }
+                throw e
+            }
         }
 
         private const val DONE_HTML =

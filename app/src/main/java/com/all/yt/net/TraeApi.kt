@@ -901,13 +901,6 @@ object TraeApi {
     ): ChatResult {
         val started = System.currentTimeMillis()
         val body = buildChatBody(model, request)
-        val connection = Http.openSse(
-            "$AGENT_HOST/api/agent/v3/llm_utils_chat",
-            chatHeaders(account, stream = true),
-            body.toString(),
-            15_000,
-            readTimeoutMs = timeoutMs,
-        )
         val text = StringBuilder()
         val reasoning = StringBuilder()
         val toolBuilders = LinkedHashMap<Int, ToolAccumulator>()
@@ -918,7 +911,13 @@ object TraeApi {
         var sawEvent = false
         var sawDone = false
         var currentEvent = ""
-        Http.withConnection(connection) {
+        Http.withSse(
+            "$AGENT_HOST/api/agent/v3/llm_utils_chat",
+            chatHeaders(account, stream = true),
+            body.toString(),
+            15_000,
+            readTimeoutMs = timeoutMs,
+        ) { connection ->
             Http.readLines(connection) { line ->
                 when {
                     line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()

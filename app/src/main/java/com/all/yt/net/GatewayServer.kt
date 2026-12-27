@@ -61,26 +61,33 @@ class GatewayServer(
 
     fun start(): Boolean {
         if (running.get()) return true
+        val socket = ServerSocket()
         try {
-            val socket = ServerSocket()
-            serverSocket = socket
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort))
+            serverSocket = socket
             running.set(true)
             Thread({ acceptLoop(socket) }, "cherry-gateway-accept").apply { isDaemon = true }.start()
             onState(true, socket.localPort, "")
             return true
         } catch (e: Throwable) {
             running.set(false)
-            runCatching { serverSocket?.close() }
+            runCatching { socket.close() }
             serverSocket = null
+            // 启动中途失败时，已经派发出去的任务和已登记的连接也要收尾，
+            // 否则下一次 start() 会新建一个实例，而旧实例的 worker 仍在跑。
+            closeAll()
             onState(false, 0, e.message ?: "网关启动失败")
             return false
         }
     }
 
-    fun stop() {
-        if (!running.getAndSet(false)) return
+    /**
+     * 关闭监听 socket、全部活动连接与 worker 池。
+     *
+     * 幂等：无论从正常停止、启动失败还是 accept 异常退出调用，效果一致。
+     */
+    private fun closeAll() {
         runCatching { serverSocket?.close() }
         serverSocket = null
         synchronized(socketLock) {
@@ -88,30 +95,52 @@ class GatewayServer(
             activeSockets.clear()
         }
         pool.shutdownNow()
+    }
+
+    fun stop() {
+        if (!running.getAndSet(false)) {
+            // 已经不在运行也要保证资源收尾：启动失败路径可能没走到 running=true。
+            closeAll()
+            return
+        }
+        closeAll()
         onState(false, 0, "")
     }
 
     private fun acceptLoop(socket: ServerSocket) {
-        while (running.get()) {
-            try {
-                val client = socket.accept()
-                synchronized(socketLock) {
-                    if (!running.get()) {
-                        client.close()
-                        return
-                    }
-                    activeSockets.add(client)
-                }
+        try {
+            while (running.get()) {
                 try {
-                    pool.execute { handleClient(client) }
-                } catch (_: RejectedExecutionException) {
-                    activeSockets.remove(client)
-                    runCatching { client.close() }
+                    val client = socket.accept()
+                    synchronized(socketLock) {
+                        if (!running.get()) {
+                            client.close()
+                            return
+                        }
+                        activeSockets.add(client)
+                    }
+                    try {
+                        pool.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        activeSockets.remove(client)
+                        runCatching { client.close() }
+                    } catch (_: Throwable) {
+                        // 提交任务的其他异常同样要关掉连接，否则会留在活动集合里直到下次停止。
+                        activeSockets.remove(client)
+                        runCatching { client.close() }
+                    }
+                } catch (_: SocketException) {
+                    break
+                } catch (_: Throwable) {
+                    if (!running.get()) break
                 }
-            } catch (_: SocketException) {
-                break
-            } catch (_: Throwable) {
-                if (!running.get()) break
+            }
+        } finally {
+            // accept 线程异常退出时也要把服务状态置回未运行，避免界面显示在跑但实际不再接受连接。
+            if (running.get()) {
+                running.set(false)
+                closeAll()
+                onState(false, 0, "网关已停止")
             }
         }
     }

@@ -608,8 +608,17 @@ object TraeV5 {
                 turnId = body.optJSONObject("turn")?.optString("user_message_id").orEmpty()
             }
             val sealed = seal(body.toString())
-            val connection = try {
-                Http.openSse("${TraeApi.AGENT_HOST}$V5_PATH", buildHeaders(account, sealed), sealed.body, 15_000, timeoutMs)
+            // 连接创建与读取收在同一个 try/finally 里：协程在两者之间被取消时连接也会被断开。
+            val result = try {
+                Http.withSse(
+                    "${TraeApi.AGENT_HOST}$V5_PATH",
+                    buildHeaders(account, sealed),
+                    sealed.body,
+                    15_000,
+                    timeoutMs,
+                ) { connection ->
+                    readRound(connection, onDelta, text, reasoning, state)
+                }
             } catch (e: ApiException) {
                 val errBody = e.responseBody
                 if (e.statusCode == 404 || errBody.contains("5900000")) {
@@ -650,7 +659,6 @@ object TraeV5 {
                     durationMs = System.currentTimeMillis() - started,
                 )
             }
-            val result = readRound(connection, onDelta, text, reasoning, state)
             if (result.contextId.isNotBlank() && contextId.isBlank()) contextId = result.contextId
             for (h in result.historyIds) if (!historyIds.contains(h)) historyIds.add(h)
 
