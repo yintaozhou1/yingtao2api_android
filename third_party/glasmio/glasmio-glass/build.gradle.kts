@@ -1,0 +1,22 @@
+plugins {
+    id("com.android.library")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+android { namespace = "io.github.neoruaa.glasmio.glass" }
+dependencies {
+    api(platform("androidx.compose:compose-bom:2026.09.00"))
+    api("androidx.compose.ui:ui")
+    api("androidx.compose.foundation:foundation:1.12.1")
+    api("androidx.compose.material3:material3:1.4.0")
+    testImplementation("junit:junit:4.13.2")
+    api(project(":glasmio-core"))
+    api(project(":glasmio-icons"))
+    api("io.github.kyant0:shapes:1.2.1")
+}
+
+android {
+    // The arm64-v8a JNI fast path is compiled from src/main/cpp/liquid_menu_sdf.cpp
+    // and packaged by the host app (app/src/main/jniLibs/arm64-v8a). The Kotlin
+    // reference implementation remains available when the native library is absent.
+    defaultConfig { consumerProguardFiles("consumer-rules.pro") }
+}

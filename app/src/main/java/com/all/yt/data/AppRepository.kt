@@ -1,0 +1,1050 @@
+package com.all.yt.data
+
+import android.content.Context
+import android.util.Log
+import com.all.yt.net.ApiException
+import com.all.yt.net.ChannelApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.random.Random
+
+class AppRepository private constructor() {
+    private lateinit var appContext: Context
+    lateinit var secret: SecretStore
+        private set
+
+    private val prefs by lazy { appContext.getSharedPreferences("cherry_gateway_prefs", Context.MODE_PRIVATE) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistMutex = Mutex()
+    private val logsMutex = Mutex()
+
+    private val _settings = MutableStateFlow(AppSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _accounts = MutableStateFlow<List<Account>>(emptyList())
+    val accounts: StateFlow<List<Account>> = _accounts.asStateFlow()
+
+    private val _models = MutableStateFlow<List<ModelInfo>>(emptyList())
+    val models: StateFlow<List<ModelInfo>> = _models.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<GatewayLog>>(emptyList())
+    val logs: StateFlow<List<GatewayLog>> = _logs.asStateFlow()
+
+    private val _stats = MutableStateFlow(GatewayStats())
+    val stats: StateFlow<GatewayStats> = _stats.asStateFlow()
+
+    private val _gatewayRunning = MutableStateFlow(false)
+    val gatewayRunning: StateFlow<Boolean> = _gatewayRunning.asStateFlow()
+
+    private val _gatewayPort = MutableStateFlow(0)
+    val gatewayPort: StateFlow<Int> = _gatewayPort.asStateFlow()
+
+    private val _gatewayError = MutableStateFlow("")
+    val gatewayError: StateFlow<String> = _gatewayError.asStateFlow()
+
+    private val _gatewayStartedAt = MutableStateFlow(0L)
+    val gatewayStartedAt: StateFlow<Long> = _gatewayStartedAt.asStateFlow()
+
+    private val _busy = MutableStateFlow<Map<String, String>>(emptyMap())
+    val busy: StateFlow<Map<String, String>> = _busy.asStateFlow()
+
+    private val _channelActionStatus = MutableStateFlow<Map<String, String>>(emptyMap())
+    val channelActionStatus: StateFlow<Map<String, String>> = _channelActionStatus.asStateFlow()
+
+    private val startupQuotaRefreshStarted = AtomicBoolean(false)
+    private val dataGeneration = AtomicLong(0)
+    private val refreshLocks = ConcurrentHashMap<String, Mutex>()
+    private val syncLocks = ConcurrentHashMap<String, Mutex>()
+
+    private val _notice = MutableStateFlow("")
+    val notice: StateFlow<String> = _notice.asStateFlow()
+
+    private val sticky = ConcurrentHashMap<String, StickyEntry>()
+    private val roundRobin = ConcurrentHashMap<String, AtomicInteger>()
+
+    data class StickyEntry(val accountId: String, val expiresAt: Long)
+
+    fun init(context: Context) {
+        if (::appContext.isInitialized) return
+        appContext = context.applicationContext
+        secret = SecretStore(appContext)
+        loadAll()
+    }
+
+    private fun loadAll() {
+        val loadedSettings = prefs.getString(KEY_SETTINGS, null)?.let { raw ->
+            runCatching { AppSettings.fromJson(JSONObject(raw)) }.getOrNull()
+        } ?: AppSettings()
+        var settingsValue = loadedSettings
+        if (settingsValue.localKey.length != 7) {
+            settingsValue = settingsValue.copy(localKey = randomKey())
+        }
+        _settings.value = settingsValue
+
+        val accountArr = prefs.getString(KEY_ACCOUNTS, null)?.let { raw ->
+            runCatching { JSONArray(raw) }.getOrNull()
+        }
+        _accounts.value = if (accountArr == null) emptyList() else {
+            (0 until accountArr.length()).mapNotNull { i ->
+                runCatching { accountArr.optJSONObject(i)?.let { Account.fromJson(it, secret) } }.getOrNull()
+            }.map { healStaleCheckin(it) }
+        }
+        // 旧版本遗留的明文 token 在下一次持久化时迁移为密文。
+        if (_accounts.value.any { account ->
+                (account.accessTokenCipher.isNotBlank() && !account.accessTokenCipher.startsWith("enc:")) ||
+                    (account.refreshTokenCipher.isNotBlank() && !account.refreshTokenCipher.startsWith("enc:"))
+            }
+        ) {
+            persistAccounts()
+        }
+
+        val modelArr = prefs.getString(KEY_MODELS, null)?.let { raw ->
+            runCatching { JSONArray(raw) }.getOrNull()
+        }
+        _models.value = if (modelArr == null) emptyList() else {
+            (0 until modelArr.length()).mapNotNull { i ->
+                runCatching { modelArr.optJSONObject(i)?.let { ModelInfo.fromJson(it) } }.getOrNull()
+            }
+        }
+
+        _stats.value = prefs.getString(KEY_STATS, null)?.let { raw ->
+            runCatching { GatewayStats.fromJson(JSONObject(raw)) }.getOrNull()
+        } ?: GatewayStats()
+
+        _logs.value = loadLogs()
+        pruneLogs()
+        persistSettingsNow()
+    }
+
+    /** 修正旧版本遗留的“已签到但显示签到成功 +N（余额 A → A）”数据。 */
+    private fun healStaleCheckin(account: Account): Account {
+        if (account.todayCheckedIn && account.lastCheckinDelta > 0.0 &&
+            account.lastCheckinBefore > 0.0 && account.lastCheckinAfter > 0.0 &&
+            account.lastCheckinAfter <= account.lastCheckinBefore && account.checkinDetail.contains("签到成功")
+        ) {
+            val detail = "今日已签到" + if (account.quotaText.isNotBlank()) " · 可用 ${account.quotaText}" else ""
+            return account.copy(
+                lastCheckinDelta = 0.0,
+                checkinStatus = "今日已签",
+                checkinDetail = detail,
+            )
+        }
+        return account
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        _settings.update(transform)
+        persistSettings()
+    }
+
+    fun setBusy(key: String, label: String?) {
+        _busy.update { current ->
+            if (label == null) current - key else current + (key to label)
+        }
+    }
+
+    fun setChannelActionStatus(channel: String, text: String) {
+        _channelActionStatus.update { current -> current + (channel to text) }
+    }
+
+    /** 操作日志（登录/删号/刷新账号/同步模型/白名单/选模型/签到等），与调用日志同存一处。 */
+    fun addOperationLog(
+        endpoint: String,
+        message: String,
+        ok: Boolean = true,
+        channel: String = "",
+        accountId: String = "",
+        model: String = "",
+        error: String = "",
+        durationMs: Long = 0L,
+    ) {
+        addLog(
+            GatewayLog(
+                endpoint = endpoint,
+                channel = channel,
+                model = model,
+                accountId = accountId,
+                ok = ok,
+                statusCode = 0,
+                error = error,
+                message = message,
+                durationMs = durationMs,
+                kind = "operation",
+            ),
+        )
+    }
+
+    fun postNotice(message: String) {
+        _notice.value = message
+    }
+
+    fun clearNotice() {
+        _notice.value = ""
+    }
+
+    fun addOrUpdateAccount(account: Account): Account {
+        var savedId = account.id
+        _accounts.update { current ->
+            var index = current.indexOfFirst { it.id == account.id }
+            if (index < 0 && account.userId.isNotBlank()) {
+                index = current.indexOfFirst { it.channel == account.channel && it.userId == account.userId }
+            }
+            if (index < 0) {
+                savedId = account.id
+                return@update current + account
+            }
+            val existing = current[index]
+            val incomingQuotaFresh = account.quotaUpdatedAt > 0L &&
+                account.quotaUpdatedAt >= existing.quotaUpdatedAt &&
+                (account.quotaText.isNotBlank() || account.quotaValue > 0.0)
+            val incomingCheckinFresh = account.lastCheckinAt > 0L && account.lastCheckinAt >= existing.lastCheckinAt
+            val merged = account.copy(
+                id = existing.id,
+                createdAt = existing.createdAt,
+                autoCheckin = existing.autoCheckin,
+                disabled = existing.disabled || account.disabled,
+                lastUsedAt = maxOf(account.lastUsedAt, existing.lastUsedAt),
+                useCount = maxOf(account.useCount, existing.useCount),
+                refreshToken = account.refreshToken.ifBlank { existing.refreshToken },
+                refreshExpiresAt = if (account.refreshToken.isBlank()) existing.refreshExpiresAt else account.refreshExpiresAt,
+                accessTokenCipher = if (account.accessToken.isNotEmpty()) account.accessTokenCipher else existing.accessTokenCipher,
+                refreshTokenCipher = if (account.refreshToken.isNotEmpty()) account.refreshTokenCipher else existing.refreshTokenCipher,
+                expiresAt = if (account.accessToken.isNotEmpty()) account.expiresAt else existing.expiresAt,
+                quotaText = if (incomingQuotaFresh) account.quotaText else existing.quotaText,
+                quotaValue = if (incomingQuotaFresh) account.quotaValue else existing.quotaValue,
+                quotaUpdatedAt = if (incomingQuotaFresh) account.quotaUpdatedAt else existing.quotaUpdatedAt,
+                checkinStatus = if (incomingCheckinFresh) account.checkinStatus else existing.checkinStatus,
+                checkinDetail = if (incomingCheckinFresh) account.checkinDetail else existing.checkinDetail,
+                todayCheckedIn = if (incomingCheckinFresh) account.todayCheckedIn else existing.todayCheckedIn,
+                dailyCredit = if (incomingCheckinFresh) account.dailyCredit else existing.dailyCredit,
+                totalCredits = maxOf(account.totalCredits, existing.totalCredits),
+                streakDays = if (incomingCheckinFresh) account.streakDays else existing.streakDays,
+                lastCheckinAt = maxOf(account.lastCheckinAt, existing.lastCheckinAt),
+                lastCheckinDelta = if (incomingCheckinFresh) account.lastCheckinDelta else existing.lastCheckinDelta,
+                lastCheckinBefore = if (incomingCheckinFresh) account.lastCheckinBefore else existing.lastCheckinBefore,
+                lastCheckinAfter = if (incomingCheckinFresh) account.lastCheckinAfter else existing.lastCheckinAfter,
+            )
+            savedId = merged.id
+            current.toMutableList().also { it[index] = merged }
+        }
+        persistAccounts()
+        return _accounts.value.firstOrNull { it.id == savedId } ?: account
+    }
+
+    fun updateAccount(id: String, transform: (Account) -> Account) {
+        _accounts.update { current -> current.map { if (it.id == id) transform(it) else it } }
+        persistAccounts()
+    }
+
+    fun removeAccount(id: String) {
+        val account = accountById(id)
+        _accounts.value = _accounts.value.filterNot { it.id == id }
+        persistAccounts()
+        if (account != null) {
+            addOperationLog(
+                "/operations/accounts/remove",
+                "删除账号：${account.displayLabel}（${Channel.fromId(account.channel)?.displayName ?: account.channel}）",
+                channel = account.channel,
+                accountId = id,
+            )
+        }
+    }
+
+    fun accountsForChannel(channel: String): List<Account> =
+        _accounts.value.filter { it.channel == channel }
+
+    fun accountById(id: String): Account? = _accounts.value.firstOrNull { it.id == id }
+
+    fun modelByKey(key: String): ModelInfo? = _models.value.firstOrNull { it.key == key }
+
+    fun enabledModels(): List<ModelInfo> {
+        val s = _settings.value
+        return _models.value.filter { model ->
+            val hasAccount = _accounts.value.any { it.channel == model.channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }
+            hasAccount && (!s.whitelistOnly || model.enabled)
+        }
+    }
+
+    fun setModelEnabled(key: String, enabled: Boolean) {
+        val target = _models.value.firstOrNull { it.key == key } ?: return
+        if (target.enabled == enabled) return
+        _models.update { list -> list.map { if (it.key == key) it.copy(enabled = enabled) else it } }
+        persistModels()
+        addOperationLog(
+            "/operations/models/select",
+            "${if (enabled) "启用" else "停用"}模型 ${target.displayName}（${target.key}）",
+            channel = target.channel,
+            model = target.modelId,
+        )
+    }
+
+    fun setAllModelsEnabled(channel: String?, enabled: Boolean) {
+        val targets = _models.value.filter { channel == null || it.channel == channel }
+        if (targets.isEmpty()) return
+        _models.update { list ->
+            list.map { if (channel == null || it.channel == channel) it.copy(enabled = enabled) else it }
+        }
+        persistModels()
+        val label = channel?.let { Channel.fromId(it)?.displayName } ?: "全部渠道"
+        addOperationLog(
+            "/operations/models/select-all",
+            "${if (enabled) "全选" else "取消全选"}模型 $label：${targets.size} 个",
+            channel = channel.orEmpty(),
+        )
+    }
+
+    fun invertModels(channel: String?) {
+        val targets = _models.value.filter { channel == null || it.channel == channel }
+        if (targets.isEmpty()) return
+        _models.update { list ->
+            list.map { if (channel == null || it.channel == channel) it.copy(enabled = !it.enabled) else it }
+        }
+        persistModels()
+        val label = channel?.let { Channel.fromId(it)?.displayName } ?: "全部渠道"
+        addOperationLog("/operations/models/invert", "反选模型 $label：${targets.size} 个", channel = channel.orEmpty())
+    }
+
+    fun setWhitelistOnly(enabled: Boolean) {
+        if (_settings.value.whitelistOnly == enabled) return
+        updateSettings { it.copy(whitelistOnly = enabled) }
+        addOperationLog("/operations/models/whitelist", if (enabled) "仅使用白名单模型：开启" else "仅使用白名单模型：关闭")
+    }
+
+    /** 返回最终生效的渠道模型数（兜底列表不会覆盖已有线上目录）。 */
+    fun replaceModels(channel: String, incoming: List<ModelInfo>): Int {
+        val oldForChannel = _models.value.filter { it.channel == channel }
+        val incomingAllFallback = incoming.isNotEmpty() && incoming.all { it.billingNote == FALLBACK_NOTE }
+        val hadOnlineModels = oldForChannel.any { it.billingNote != FALLBACK_NOTE }
+        if (incomingAllFallback && hadOnlineModels) return oldForChannel.size
+        val oldEnabled = oldForChannel.associate { it.modelId to it.enabled }
+        val merged = incoming.map { it.copy(enabled = oldEnabled[it.modelId] ?: it.enabled) }
+        _models.update { current -> current.filterNot { it.channel == channel } + merged }
+        persistModels()
+        return merged.size
+    }
+
+    fun addLog(log: GatewayLog) {
+        if (!_settings.value.loggingEnabled && log.kind == "call") return
+        val cutoff = System.currentTimeMillis() - _settings.value.logRetentionDays * 86_400_000L
+        _logs.update { current -> (listOf(log) + current).filter { it.timestamp >= cutoff }.take(MAX_LOGS) }
+        persistLogs()
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+        persistLogs()
+    }
+
+    fun pruneLogs() {
+        val cutoff = System.currentTimeMillis() - _settings.value.logRetentionDays * 86_400_000L
+        var changed = false
+        _logs.update { current ->
+            val next = current.filter { it.timestamp >= cutoff }
+            if (next.size != current.size) changed = true
+            next
+        }
+        if (changed) persistLogs()
+    }
+
+    fun recordStats(ok: Boolean, usage: TokenUsage, durationMs: Long, ttftMs: Long) {
+        _stats.update { s ->
+            s.copy(
+                totalRequests = s.totalRequests + 1,
+                successRequests = s.successRequests + if (ok) 1 else 0,
+                failedRequests = s.failedRequests + if (ok) 0 else 1,
+                promptTokens = s.promptTokens + usage.promptTokens,
+                completionTokens = s.completionTokens + usage.completionTokens,
+                cachedTokens = s.cachedTokens + usage.cachedTokens,
+                totalDurationMs = s.totalDurationMs + max(0L, durationMs),
+                totalTtftMs = s.totalTtftMs + if (ttftMs > 0) ttftMs else 0,
+                ttftSamples = s.ttftSamples + if (ttftMs > 0) 1 else 0,
+            )
+        }
+        persistStats()
+    }
+
+    fun setGatewayState(running: Boolean, port: Int, error: String = "") {
+        _gatewayRunning.value = running
+        _gatewayPort.value = port
+        _gatewayError.value = error
+        _gatewayStartedAt.value = if (running) {
+            if (_gatewayStartedAt.value > 0) _gatewayStartedAt.value else System.currentTimeMillis()
+        } else 0L
+    }
+
+    fun randomizeKey() {
+        updateSettings { it.copy(localKey = randomKey()) }
+    }
+
+    fun randomKey(): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        return (1..7).map { alphabet[Random.nextInt(alphabet.length)] }.joinToString("")
+    }
+
+    fun pickAccount(channel: String, sessionKey: String): Account? {
+        val candidates = _accounts.value.filter {
+            it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
+        }
+        if (candidates.isEmpty()) return null
+        val s = _settings.value
+        val now = System.currentTimeMillis()
+        val stickyKey = "$channel|$sessionKey"
+        if (s.stickyEnabled && sessionKey.isNotBlank()) {
+            sticky.entries.removeIf { it.value.expiresAt <= now }
+            val entry = sticky[stickyKey]
+            if (entry != null) {
+                candidates.firstOrNull { it.id == entry.accountId }?.let { return it }
+            }
+        }
+        val selected = if (s.routingStrategy == "least_used") {
+            candidates.minWithOrNull(compareBy<Account> { it.useCount }.thenBy { it.lastUsedAt })
+        } else {
+            val counter = roundRobin.getOrPut(channel) { AtomicInteger(0) }
+            candidates[Math.floorMod(counter.getAndIncrement(), candidates.size)]
+        } ?: candidates.first()
+        if (s.stickyEnabled && sessionKey.isNotBlank()) {
+            sticky[stickyKey] = StickyEntry(selected.id, now + s.stickyTtlMinutes * 60_000L)
+        }
+        return selected
+    }
+
+    fun candidateAccounts(channel: String, sessionKey: String): List<Account> {
+        val candidates = _accounts.value.filter {
+            it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
+        }
+        if (candidates.isEmpty()) return emptyList()
+        val first = pickAccount(channel, sessionKey)
+        return listOfNotNull(first) + candidates.filter { it.id != first?.id }
+    }
+
+    fun recordUsage(accountId: String) {
+        updateAccount(accountId) {
+            it.copy(lastUsedAt = System.currentTimeMillis(), useCount = it.useCount + 1)
+        }
+    }
+
+    private fun isCredentialFailure(error: Throwable): Boolean =
+        error is ApiException && (error.statusCode == 401 || error.statusCode == 403)
+
+    /** 仅当账号当前仍使用失败请求时的同一 token 才标为需重登，避免陈旧失败覆盖新登录态。 */
+    fun markNeedsReloginIfToken(accountId: String, accessToken: String) {
+        updateAccount(accountId) { account ->
+            if (account.accessToken == accessToken) account.copy(needsRelogin = true) else account
+        }
+    }
+
+    suspend fun ensureFreshToken(account: Account): Account? {
+        val id = account.id
+        val current = accountById(id) ?: return null
+        val now = System.currentTimeMillis()
+        if (current.expiresAt == 0L || current.expiresAt > now + 60_000L) return current
+        val lock = refreshLocks.getOrPut(id) { Mutex() }
+        return lock.withLock {
+            val latest = accountById(id) ?: return@withLock null
+            val now2 = System.currentTimeMillis()
+            if (latest.expiresAt == 0L || latest.expiresAt > now2 + 60_000L) return@withLock latest
+            if (latest.refreshToken.isBlank()) {
+                updateAccount(id) { it.copy(needsRelogin = true) }
+                return@withLock null
+            }
+            try {
+                val refreshed = ChannelApi.refreshAccount(latest)
+                if (accountById(id) == null) return@withLock null
+                addOrUpdateAccount(refreshed.copy(needsRelogin = false))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "refresh failed: ${e.message}")
+                if (isCredentialFailure(e)) {
+                    updateAccount(id) { if (it.accessToken == latest.accessToken) it.copy(needsRelogin = true) else it }
+                }
+                null
+            }
+        }
+    }
+
+    suspend fun syncModels(
+        channel: String,
+        source: String = "manual",
+        preferredAccountId: String? = null,
+    ): Result<Int> {
+        val name = Channel.fromId(channel)?.displayName ?: channel
+        val lock = syncLocks.getOrPut(channel) { Mutex() }
+        return lock.withLock {
+            val account = preferredAccountId?.let { accountById(it) }?.takeIf {
+                it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
+            } ?: pickAccount(channel, "sync")
+            if (account == null) {
+                addOperationLog(
+                    "/operations/models/sync",
+                    "同步模型失败：$name 未登录",
+                    ok = false,
+                    channel = channel,
+                    error = "未登录账号",
+                )
+                return@withLock Result.failure(IllegalStateException("请先登录 $name"))
+            }
+            val generation = dataGeneration.get()
+            setBusy("models:$channel", "同步模型…")
+            try {
+                val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
+                val list = ChannelApi.fetchModels(fresh, _settings.value.fallbackModelsEnabled)
+                if (dataGeneration.get() != generation) error("本地数据已清除")
+                val existing = _models.value.filter { it.channel == channel }
+                if (list.isEmpty() && existing.isNotEmpty()) error("未获取到模型目录")
+                val applied = replaceModels(channel, list)
+                updateAccount(fresh.id) { it.copy(lastUsedAt = System.currentTimeMillis()) }
+                val sourceNote = if (source.isNotBlank() && source != "manual") "（$source）" else ""
+                addOperationLog(
+                    "/operations/models/sync",
+                    "同步模型完成：$name $applied 个$sourceNote",
+                    channel = channel,
+                    accountId = fresh.id,
+                )
+                Result.success(applied)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                addOperationLog(
+                    "/operations/models/sync",
+                    "同步模型失败：$name",
+                    ok = false,
+                    channel = channel,
+                    accountId = account.id,
+                    error = e.message.orEmpty(),
+                )
+                Result.failure(e)
+            } finally {
+                setBusy("models:$channel", null)
+            }
+        }
+    }
+
+    private fun quotaUnitOf(text: String): String =
+        if (text.contains("token", ignoreCase = true)) "tokens" else "credits"
+
+    private fun buildCheckinDetail(
+        result: CheckinResult,
+        delta: Double,
+        before: Double,
+        after: Double,
+        afterText: String,
+        unit: String,
+    ): String {
+        val quotaNote = when {
+            before > 0.0 && after > before ->
+                "（${ChannelApi.formatQuota(before, unit)} → ${ChannelApi.formatQuota(after, unit)}）"
+            afterText.isNotBlank() -> " · 可用 $afterText"
+            else -> ""
+        }
+        if (result.alreadyCheckedIn) return "今日已签到$quotaNote"
+        if (!result.ok) return "签到失败：${result.message.ifBlank { "上游未返回原因" }}"
+        return when {
+            delta > 0.0 -> "签到成功 +${ChannelApi.formatQuota(delta, unit)}$quotaNote"
+            else -> "签到成功$quotaNote"
+        }
+    }
+
+    suspend fun checkin(accountId: String): Result<CheckinResult> {
+        val account = accountById(accountId) ?: return Result.failure(IllegalStateException("账号不存在"))
+        setBusy("checkin:$accountId", "签到中…")
+        return try {
+            val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
+            var beforeValue = fresh.quotaValue
+            var beforeText = fresh.quotaText
+            // 签到前总是取一次实时余额，避免用旧缓存作差或用“今天奖励额”代替实际变化。
+            val preSnapshot = try {
+                ChannelApi.fetchQuotaSnapshot(fresh)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (preSnapshot != null) {
+                beforeValue = preSnapshot.amount
+                beforeText = preSnapshot.text
+            }
+            val wasCheckedIn = fresh.todayCheckedIn
+            // WorkBuddy 等渠道先查今日状态：已签到就直接按“今日已签到”处理，
+            // 不再发 claim（部分渠道对已签到仍幂等返回成功码，会误显示“签到成功 +奖励”）。
+            // TRAE / Raccoon 在各自 *Api 内部已先查状态，这里不重复请求。
+            val statusBefore = if (account.channel != Channel.RACCOON.id && account.channel != Channel.TRAE.id) {
+                runCatching { ChannelApi.checkinStatus(fresh) }.getOrNull()
+            } else null
+            val result = if (statusBefore?.todayCheckedIn == true) {
+                CheckinResult(
+                    ok = true,
+                    alreadyCheckedIn = true,
+                    credit = 0.0,
+                    streakDays = statusBefore.streakDays,
+                    message = "今日已签到",
+                )
+            } else {
+                ChannelApi.checkin(fresh)
+            }
+            val snapshot = if (result.ok || result.alreadyCheckedIn || result.needsCaptcha) {
+                try {
+                    ChannelApi.fetchQuotaSnapshot(fresh)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+            } else null
+            val afterValue = snapshot?.amount ?: beforeValue
+            val afterText = snapshot?.text ?: beforeText
+            val quotaObserved = preSnapshot != null && snapshot != null
+            // 已拿到签到前后两次真实余额时，以余额变化为准；余额未涨不能再拿上游的“今日奖励额”当本次增量。
+            val delta = when {
+                result.alreadyCheckedIn || result.needsCaptcha -> 0.0
+                quotaObserved -> (afterValue - beforeValue).coerceAtLeast(0.0)
+                result.ok && result.credit > 0.0 -> result.credit
+                else -> 0.0
+            }
+            val normalized = if (result.ok && !result.alreadyCheckedIn && (
+                    (quotaObserved && afterValue <= beforeValue) || (wasCheckedIn && !quotaObserved)
+                )
+            ) {
+                result.copy(alreadyCheckedIn = true, credit = 0.0, message = "今日已签到")
+            } else result
+            val pendingCaptcha = normalized.needsCaptcha
+            val unit = quotaUnitOf(afterText.ifBlank { beforeText })
+            val detail = if (pendingCaptcha) {
+                normalized.message.ifBlank { "待滑块验证后领取" }
+            } else {
+                buildCheckinDetail(normalized, delta, beforeValue, afterValue, afterText, unit)
+            }
+            val now = System.currentTimeMillis()
+            val statusLabel = when {
+                pendingCaptcha -> "待领取"
+                normalized.alreadyCheckedIn -> "今日已签"
+                normalized.ok -> if (account.channel == Channel.RACCOON.id) "已领取" else "已签到"
+                else -> if (account.todayCheckedIn) "今日已签" else "签到失败"
+            }
+            updateAccount(accountId) {
+                it.copy(
+                    todayCheckedIn = it.todayCheckedIn || normalized.ok || normalized.alreadyCheckedIn,
+                    checkinStatus = statusLabel,
+                    checkinDetail = detail,
+                    dailyCredit = when {
+                        delta > 0.0 -> delta
+                        normalized.credit > 0.0 && !normalized.alreadyCheckedIn -> normalized.credit
+                        else -> it.dailyCredit
+                    },
+                    totalCredits = if (delta > 0.0) it.totalCredits + delta else it.totalCredits,
+                    streakDays = if (normalized.streakDays > 0) normalized.streakDays else it.streakDays,
+                    lastCheckinAt = if (normalized.ok || normalized.alreadyCheckedIn) now else it.lastCheckinAt,
+                    quotaText = if (snapshot != null) afterText else it.quotaText,
+                    quotaValue = if (snapshot != null) afterValue else it.quotaValue,
+                    quotaUpdatedAt = if (snapshot != null) now else it.quotaUpdatedAt,
+                    lastCheckinDelta = delta,
+                    lastCheckinBefore = if (beforeValue > 0.0) beforeValue else it.lastCheckinBefore,
+                    lastCheckinAfter = if (snapshot != null) afterValue else it.lastCheckinAfter,
+                )
+            }
+            val okForLog = normalized.ok || normalized.alreadyCheckedIn || pendingCaptcha
+            addOperationLog(
+                "/operations/accounts/checkin",
+                "签到 ${account.displayLabel}：$detail",
+                ok = okForLog,
+                channel = account.channel,
+                accountId = accountId,
+                error = if (!okForLog) normalized.message.ifBlank { "签到失败" } else "",
+            )
+            Result.success(normalized.copy(message = detail, credit = delta))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            updateAccount(accountId) {
+                it.copy(
+                    checkinStatus = if (it.todayCheckedIn) "今日已签" else "签到失败",
+                    checkinDetail = "签到失败：${e.message ?: "网络错误"}",
+                )
+            }
+            addOperationLog(
+                "/operations/accounts/checkin",
+                "签到 ${account.displayLabel} 失败",
+                ok = false,
+                channel = account.channel,
+                accountId = accountId,
+                error = e.message.orEmpty(),
+            )
+            Result.failure(e)
+        } finally {
+            setBusy("checkin:$accountId", null)
+        }
+    }
+
+    suspend fun checkinChannel(channelId: String): String {
+        val accounts = accountsForChannel(channelId).filter { !it.disabled }
+        if (accounts.isEmpty()) return "未登录账号"
+        var ok = 0
+        var already = 0
+        var pending = 0
+        var failed = 0
+        for (account in accounts) {
+            val result = checkin(account.id).getOrNull()
+            when {
+                result == null -> failed++
+                result.alreadyCheckedIn -> already++
+                result.needsCaptcha -> pending++
+                result.ok -> ok++
+                else -> failed++
+            }
+        }
+        val name = Channel.fromId(channelId)?.displayName ?: channelId
+        addOperationLog(
+            "/operations/accounts/checkin-channel",
+            "批量签到 $name：成功 $ok，已签到 $already，待验证 $pending，失败 $failed",
+            ok = failed == 0,
+            channel = channelId,
+            error = if (failed > 0) "$failed 个账号签到失败" else "",
+        )
+        val summary = summarizeChannelCheckin(channelId)
+        setChannelActionStatus(channelId, summary)
+        return summary
+    }
+
+    fun summarizeChannelCheckin(channelId: String): String {
+        val accounts = accountsForChannel(channelId)
+        if (accounts.isEmpty()) return "未登录账号"
+        return accounts.joinToString("\n") { account ->
+            val detail = account.checkinDetail.ifBlank { account.checkinStatus.ifBlank { "尚未签到" } }
+            "${account.displayLabel}：$detail"
+        }
+    }
+
+    suspend fun completeRaccoonDailyClaim(accountId: String, result: CheckinResult): String {
+        val account = accountById(accountId) ?: return result.message
+        val before = account.quotaValue
+        val beforeText = account.quotaText
+        val snapshot = runCatching { ChannelApi.fetchQuotaSnapshot(account) }.getOrNull()
+        val after = snapshot?.amount ?: before
+        val afterText = snapshot?.text ?: beforeText
+        val delta = when {
+            result.alreadyCheckedIn -> 0.0
+            before > 0.0 && snapshot != null && after > before -> after - before
+            result.ok && result.credit > 0.0 -> result.credit
+            else -> 0.0
+        }
+        val unit = quotaUnitOf(afterText.ifBlank { beforeText })
+        val detail = buildCheckinDetail(result, delta, before, after, afterText, unit)
+        val now = System.currentTimeMillis()
+        val statusLabel = when {
+            result.ok && !result.alreadyCheckedIn -> "已领取"
+            result.ok || result.alreadyCheckedIn -> "今日已签"
+            else -> "领取失败"
+        }
+        updateAccount(accountId) {
+            it.copy(
+                todayCheckedIn = it.todayCheckedIn || result.ok || result.alreadyCheckedIn,
+                checkinStatus = statusLabel,
+                checkinDetail = detail,
+                dailyCredit = if (delta > 0.0) delta else if (!result.alreadyCheckedIn && result.credit > 0.0) result.credit else it.dailyCredit,
+                totalCredits = if (delta > 0.0) it.totalCredits + delta else it.totalCredits,
+                streakDays = if (result.streakDays > 0) result.streakDays else it.streakDays,
+                lastCheckinAt = if (result.ok || result.alreadyCheckedIn) now else it.lastCheckinAt,
+                quotaText = if (snapshot != null) afterText else it.quotaText,
+                quotaValue = if (snapshot != null) after else it.quotaValue,
+                quotaUpdatedAt = if (snapshot != null) now else it.quotaUpdatedAt,
+                lastCheckinDelta = delta,
+                lastCheckinBefore = if (before > 0.0) before else it.lastCheckinBefore,
+                lastCheckinAfter = if (snapshot != null) after else it.lastCheckinAfter,
+            )
+        }
+        addOperationLog(
+            "/operations/accounts/checkin",
+            "领取每日积分 ${account.displayLabel}：$detail",
+            ok = result.ok || result.alreadyCheckedIn,
+            channel = account.channel,
+            accountId = accountId,
+            error = if (!result.ok && !result.alreadyCheckedIn) result.message.orEmpty() else "",
+        )
+        try {
+            refreshCheckinStatus(accountId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+        updateAccount(accountId) {
+            it.copy(checkinStatus = statusLabel, checkinDetail = detail)
+        }
+        setChannelActionStatus("raccoon", summarizeChannelCheckin("raccoon"))
+        return detail
+    }
+
+    suspend fun refreshCheckinStatus(accountId: String): Result<CheckinStatus> {
+        val account = accountById(accountId) ?: return Result.failure(IllegalStateException("账号不存在"))
+        return try {
+            val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
+            val status = ChannelApi.checkinStatus(fresh)
+            updateAccount(accountId) {
+                it.copy(
+                    todayCheckedIn = status.todayCheckedIn,
+                    dailyCredit = if (status.dailyCredit > 0.0) status.dailyCredit else it.dailyCredit,
+                    totalCredits = if (status.totalCredits > 0.0) status.totalCredits else it.totalCredits,
+                    streakDays = if (status.streakDays > 0) status.streakDays else it.streakDays,
+                    checkinStatus = if (status.todayCheckedIn) "今日已签" else if (status.claimable) "可领取" else if (status.active) "未签到" else "无活动",
+                    checkinDetail = status.message.ifBlank { it.checkinDetail },
+                )
+            }
+            Result.success(status)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun refreshAccountInfo(accountId: String): Result<Account> {
+        val account = accountById(accountId) ?: return Result.failure(IllegalStateException("账号不存在"))
+        return try {
+            val generation = dataGeneration.get()
+            val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
+            val updated = ChannelApi.fetchAccountInfo(fresh)
+            val snapshot = try {
+                ChannelApi.fetchQuotaSnapshot(updated)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (dataGeneration.get() != generation || accountById(accountId) == null) {
+                error("账号已删除或本地数据已清除")
+            }
+            val now = System.currentTimeMillis()
+            updateAccount(accountId) { existing ->
+                existing.copy(
+                    userId = updated.userId.ifBlank { existing.userId },
+                    nickname = updated.nickname.ifBlank { existing.nickname },
+                    phone = updated.phone.ifBlank { existing.phone },
+                    email = updated.email.ifBlank { existing.email },
+                    enterpriseId = updated.enterpriseId.ifBlank { existing.enterpriseId },
+                    quotaText = snapshot?.text ?: existing.quotaText,
+                    quotaValue = snapshot?.amount ?: existing.quotaValue,
+                    quotaUpdatedAt = if (snapshot != null) now else existing.quotaUpdatedAt,
+                )
+            }
+            val merged = accountById(accountId) ?: error("账号已删除")
+            addOperationLog(
+                "/operations/accounts/refresh",
+                "刷新账号：${merged.displayLabel} · 可用 ${merged.quotaText.ifBlank { "未获取" }}",
+                channel = account.channel,
+                accountId = accountId,
+            )
+            Result.success(merged)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            addOperationLog(
+                "/operations/accounts/refresh",
+                "刷新账号失败：${account.displayLabel}",
+                ok = false,
+                channel = account.channel,
+                accountId = accountId,
+                error = e.message.orEmpty(),
+            )
+            Result.failure(e)
+        }
+    }
+
+    suspend fun refreshChannelAccounts(channelId: String): Pair<Int, Int> {
+        val ids = accountsForChannel(channelId).map { it.id }
+        if (ids.isEmpty()) return 0 to 0
+        var ok = 0
+        for (id in ids) {
+            if (refreshAccountInfo(id).isSuccess) ok++
+        }
+        val name = Channel.fromId(channelId)?.displayName ?: channelId
+        addOperationLog(
+            "/operations/accounts/refresh-channel",
+            "批量刷新账号信息 $name：成功 $ok/${ids.size}",
+            ok = ok == ids.size,
+            channel = channelId,
+            error = if (ok < ids.size) "${ids.size - ok} 个账号刷新失败" else "",
+        )
+        return ok to ids.size
+    }
+
+    suspend fun refreshQuota(accountId: String): Result<QuotaSnapshot> {
+        val account = accountById(accountId) ?: return Result.failure(IllegalStateException("账号不存在"))
+        return try {
+            val generation = dataGeneration.get()
+            val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
+            val snapshot = ChannelApi.fetchQuotaSnapshot(fresh) ?: error("额度接口未返回数据")
+            if (dataGeneration.get() != generation || accountById(accountId) == null) {
+                error("账号已删除或本地数据已清除")
+            }
+            val now = System.currentTimeMillis()
+            updateAccount(accountId) {
+                it.copy(quotaText = snapshot.text, quotaValue = snapshot.amount, quotaUpdatedAt = now)
+            }
+            Result.success(snapshot)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    /** APK 进程冷启动时各刷新一次全部账号额度（仅首次调用生效）。 */
+    fun scheduleStartupQuotaRefresh() {
+        if (!startupQuotaRefreshStarted.compareAndSet(false, true)) return
+        scope.launch {
+            val generation = dataGeneration.get()
+            val accounts = _accounts.value.filter { !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }
+            if (accounts.isEmpty()) return@launch
+            var ok = 0
+            for (account in accounts) {
+                if (dataGeneration.get() != generation) return@launch
+                if (refreshQuota(account.id).isSuccess) ok++
+            }
+            if (dataGeneration.get() != generation) return@launch
+            addOperationLog(
+                "/operations/accounts/quota-startup",
+                "冷启动刷新额度：成功 $ok/${accounts.size} 个账号",
+                ok = ok == accounts.size,
+                error = if (ok < accounts.size) "${accounts.size - ok} 个账号额度刷新失败" else "",
+            )
+        }
+    }
+
+    private fun persistSettings() {
+        scope.launch { persistMutex.withLock { writeSettings(_settings.value) } }
+    }
+
+    private fun persistSettingsNow() {
+        writeSettings(_settings.value)
+    }
+
+    private fun writeSettings(value: AppSettings) {
+        prefs.edit().putString(KEY_SETTINGS, value.toJson().toString()).apply()
+    }
+
+    private fun persistAccounts() {
+        scope.launch {
+            persistMutex.withLock {
+                runCatching {
+                    val arr = JSONArray()
+                    _accounts.value.forEach { arr.put(it.toJson(secret)) }
+                    prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+                }.onFailure { Log.w(TAG, "persist accounts failed: ${it.message}") }
+            }
+        }
+    }
+
+    private fun persistModels() {
+        scope.launch {
+            persistMutex.withLock {
+                runCatching {
+                    val arr = JSONArray()
+                    _models.value.forEach { arr.put(it.toJson()) }
+                    prefs.edit().putString(KEY_MODELS, arr.toString()).apply()
+                }.onFailure { Log.w(TAG, "persist models failed: ${it.message}") }
+            }
+        }
+    }
+
+    private fun persistStats() {
+        scope.launch {
+            persistMutex.withLock {
+                runCatching {
+                    prefs.edit().putString(KEY_STATS, _stats.value.toJson().toString()).apply()
+                }.onFailure { Log.w(TAG, "persist stats failed: ${it.message}") }
+            }
+        }
+    }
+
+    private fun loadLogs(): List<GatewayLog> {
+        val file = File(appContext.filesDir, LOG_FILE)
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText(Charsets.UTF_8))
+            (0 until arr.length()).mapNotNull { i ->
+                runCatching { arr.optJSONObject(i)?.let { GatewayLog.fromJson(it) } }.getOrNull()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistLogs() {
+        scope.launch {
+            logsMutex.withLock {
+                runCatching {
+                    val arr = JSONArray()
+                    _logs.value.forEach { arr.put(it.toJson()) }
+                    val file = File(appContext.filesDir, LOG_FILE)
+                    val tmp = File(appContext.filesDir, "$LOG_FILE.tmp")
+                    FileOutputStream(tmp).use { out ->
+                        out.write(arr.toString().toByteArray(Charsets.UTF_8))
+                        out.fd.sync()
+                    }
+                    try {
+                        Files.move(
+                            tmp.toPath(),
+                            file.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE,
+                        )
+                    } catch (_: Throwable) {
+                        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }.onFailure { Log.w(TAG, "persist logs failed: ${it.message}") }
+            }
+        }
+    }
+
+    fun wipeLocalData() {
+        dataGeneration.incrementAndGet()
+        _accounts.value = emptyList()
+        _models.value = emptyList()
+        _logs.value = emptyList()
+        _stats.value = GatewayStats()
+        _channelActionStatus.value = emptyMap()
+        _busy.value = emptyMap()
+        _notice.value = ""
+        _gatewayError.value = ""
+        sticky.clear()
+        roundRobin.clear()
+        refreshLocks.clear()
+        syncLocks.clear()
+        prefs.edit().clear().apply()
+        runCatching { File(appContext.filesDir, LOG_FILE).delete() }
+        runCatching { File(appContext.filesDir, "$LOG_FILE.tmp").delete() }
+        secret.clearKey()
+        _settings.value = AppSettings(localKey = randomKey())
+        persistSettingsNow()
+    }
+
+    companion object {
+        private const val TAG = "AppRepository"
+        private const val KEY_SETTINGS = "settings"
+        private const val KEY_ACCOUNTS = "accounts"
+        private const val KEY_MODELS = "models"
+        private const val KEY_STATS = "stats"
+        private const val LOG_FILE = "gateway_logs.json"
+        private const val MAX_LOGS = 1000
+        const val FALLBACK_NOTE = "内置兜底"
+
+        val instance: AppRepository by lazy { AppRepository() }
+    }
+}

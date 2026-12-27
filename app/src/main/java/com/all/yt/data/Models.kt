@@ -1,0 +1,593 @@
+package com.all.yt.data
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.UUID
+
+enum class Channel(
+    val id: String,
+    val displayName: String,
+    val accentHex: String,
+) {
+    WORKBUDDY_CN("buddy", "WorkBuddy 国内版", "#2B6CFF"),
+    WORKBUDDY_INTL("workbuddy", "WorkBuddy 国际版", "#0A84FF"),
+    TRAE("trae", "TRAE", "#7C4DFF"),
+    RACCOON("raccoon", "Raccoon 商汤", "#E86A33");
+
+    companion object {
+        fun fromId(id: String): Channel? = entries.firstOrNull { it.id == id }
+    }
+}
+
+data class Account(
+    val id: String = UUID.randomUUID().toString(),
+    val channel: String,
+    val userId: String = "",
+    val nickname: String = "",
+    val phone: String = "",
+    val email: String = "",
+    val accessToken: String = "",
+    val refreshToken: String = "",
+    val expiresAt: Long = 0L,
+    val refreshExpiresAt: Long = 0L,
+    val domain: String = "",
+    val enterpriseId: String = "",
+    val officeIdentity: String = "",
+    val deviceId: String = "",
+    val machineId: String = "",
+    val apiHost: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val lastUsedAt: Long = 0L,
+    val disabled: Boolean = false,
+    val needsRelogin: Boolean = false,
+    val autoCheckin: Boolean = false,
+    val checkinStatus: String = "",
+    val checkinDetail: String = "",
+    val totalCredits: Double = 0.0,
+    val dailyCredit: Double = 0.0,
+    val streakDays: Int = 0,
+    val todayCheckedIn: Boolean = false,
+    val lastCheckinAt: Long = 0L,
+    val useCount: Long = 0L,
+    /** 上游账号可用额度（已格式化，如“1234 积分” / “12.3K tokens”）。 */
+    val quotaText: String = "",
+    val quotaUpdatedAt: Long = 0L,
+    /** 最近一次成功读取的额度原始数值（用于签到前后变化计算；0 表示未知）。 */
+    val quotaValue: Double = 0.0,
+    /** 最近一次签到尝试观测到的积分变化与签到前后额度。 */
+    val lastCheckinDelta: Double = 0.0,
+    val lastCheckinBefore: Double = 0.0,
+    val lastCheckinAfter: Double = 0.0,
+    /** 原始密文仅在解密为空时用于原样写回，避免 Keystore 暂态故障抹掉旧密文。 */
+    val accessTokenCipher: String = "",
+    val refreshTokenCipher: String = "",
+) {
+    val displayLabel: String
+        get() = nickname.ifBlank { email.ifBlank { phone.ifBlank { userId.ifBlank { "未命名账号" } } } }
+
+    fun toJson(secret: SecretStore): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("channel", channel)
+        put("userId", userId)
+        put("nickname", nickname)
+        put("phone", phone)
+        put("email", email)
+        put("accessToken", if (accessToken.isNotEmpty()) secret.encrypt(accessToken) else accessTokenCipher)
+        put("refreshToken", if (refreshToken.isNotEmpty()) secret.encrypt(refreshToken) else refreshTokenCipher)
+        put("expiresAt", expiresAt)
+        put("refreshExpiresAt", refreshExpiresAt)
+        put("domain", domain)
+        put("enterpriseId", enterpriseId)
+        put("officeIdentity", officeIdentity)
+        put("deviceId", deviceId)
+        put("machineId", machineId)
+        put("apiHost", apiHost)
+        put("createdAt", createdAt)
+        put("lastUsedAt", lastUsedAt)
+        put("disabled", disabled)
+        put("needsRelogin", needsRelogin)
+        put("autoCheckin", autoCheckin)
+        put("checkinStatus", checkinStatus)
+        put("checkinDetail", checkinDetail)
+        put("totalCredits", totalCredits)
+        put("dailyCredit", dailyCredit)
+        put("streakDays", streakDays)
+        put("todayCheckedIn", todayCheckedIn)
+        put("lastCheckinAt", lastCheckinAt)
+        put("useCount", useCount)
+        put("quotaText", quotaText)
+        put("quotaUpdatedAt", quotaUpdatedAt)
+        put("quotaValue", quotaValue)
+        put("lastCheckinDelta", lastCheckinDelta)
+        put("lastCheckinBefore", lastCheckinBefore)
+        put("lastCheckinAfter", lastCheckinAfter)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject, secret: SecretStore): Account {
+            val accessRaw = obj.optString("accessToken")
+            val refreshRaw = obj.optString("refreshToken")
+            val access = secret.decryptOrNull(accessRaw)
+            val refresh = secret.decryptOrNull(refreshRaw)
+            return Account(
+                id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                channel = obj.optString("channel"),
+                userId = obj.optString("userId"),
+                nickname = obj.optString("nickname"),
+                phone = obj.optString("phone"),
+                email = obj.optString("email"),
+                accessToken = access.orEmpty(),
+                refreshToken = refresh.orEmpty(),
+                expiresAt = obj.optLong("expiresAt", 0L),
+                refreshExpiresAt = obj.optLong("refreshExpiresAt", 0L),
+                domain = obj.optString("domain"),
+                enterpriseId = obj.optString("enterpriseId"),
+                officeIdentity = obj.optString("officeIdentity"),
+                deviceId = obj.optString("deviceId"),
+                machineId = obj.optString("machineId"),
+                apiHost = obj.optString("apiHost"),
+                createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+                lastUsedAt = obj.optLong("lastUsedAt", 0L),
+                disabled = obj.optBoolean("disabled", false),
+                needsRelogin = obj.optBoolean("needsRelogin", false) || (accessRaw.isNotBlank() && access == null),
+                autoCheckin = obj.optBoolean("autoCheckin", false),
+                checkinStatus = obj.optString("checkinStatus"),
+                checkinDetail = obj.optString("checkinDetail"),
+                totalCredits = obj.optDouble("totalCredits", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                dailyCredit = obj.optDouble("dailyCredit", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                streakDays = obj.optInt("streakDays", 0),
+                todayCheckedIn = obj.optBoolean("todayCheckedIn", false),
+                lastCheckinAt = obj.optLong("lastCheckinAt", 0L),
+                useCount = obj.optLong("useCount", obj.optLong("usage7d", 0L)),
+                quotaText = obj.optString("quotaText"),
+                quotaUpdatedAt = obj.optLong("quotaUpdatedAt", 0L),
+                quotaValue = obj.optDouble("quotaValue", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                lastCheckinDelta = obj.optDouble("lastCheckinDelta", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                lastCheckinBefore = obj.optDouble("lastCheckinBefore", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                lastCheckinAfter = obj.optDouble("lastCheckinAfter", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                accessTokenCipher = accessRaw,
+                refreshTokenCipher = refreshRaw,
+            )
+        }
+    }
+}
+
+data class ModelInfo(
+    val channel: String,
+    val modelId: String,
+    val displayName: String,
+    val contextWindow: Int = 0,
+    val maxOutputTokens: Int = 0,
+    val supportsImages: Boolean = false,
+    val multiplier: Double = 1.0,
+    val originalMultiplier: Double? = null,
+    val billingNote: String = "",
+    val reasoningEfforts: List<String> = emptyList(),
+    val defaultEffort: String? = null,
+    val function: String = "",
+    val configName: String = "",
+    val maxMode: Boolean = false,
+    val maxContextWindow: Int = 0,
+    val maxModeOutputTokens: Int = 0,
+    val enabled: Boolean = true,
+    val fetchedAt: Long = System.currentTimeMillis(),
+) {
+    val key: String get() = "$channel/$modelId"
+    val multiplierLabel: String
+        get() = if (originalMultiplier != null && originalMultiplier > multiplier + 0.0001) {
+            "x${fmt(originalMultiplier)}→x${fmt(multiplier)}"
+        } else "x${fmt(multiplier)}"
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("channel", channel)
+        put("modelId", modelId)
+        put("displayName", displayName)
+        put("contextWindow", contextWindow)
+        put("maxOutputTokens", maxOutputTokens)
+        put("supportsImages", supportsImages)
+        put("multiplier", multiplier)
+        originalMultiplier?.let { put("originalMultiplier", it) }
+        put("billingNote", billingNote)
+        put("reasoningEfforts", JSONArray(reasoningEfforts))
+        defaultEffort?.let { put("defaultEffort", it) }
+        put("function", function)
+        put("configName", configName)
+        put("maxMode", maxMode)
+        put("maxContextWindow", maxContextWindow)
+        put("maxModeOutputTokens", maxModeOutputTokens)
+        put("enabled", enabled)
+        put("fetchedAt", fetchedAt)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): ModelInfo {
+            val efforts = obj.optJSONArray("reasoningEfforts")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+            }.orEmpty()
+            return ModelInfo(
+                channel = obj.optString("channel"),
+                modelId = obj.optString("modelId"),
+                displayName = obj.optString("displayName").ifBlank { obj.optString("modelId") },
+                contextWindow = obj.optInt("contextWindow", 0),
+                maxOutputTokens = obj.optInt("maxOutputTokens", 0),
+                supportsImages = obj.optBoolean("supportsImages", false),
+                multiplier = obj.optDouble("multiplier", 1.0).takeIf { it.isFinite() } ?: 1.0,
+                originalMultiplier = if (obj.has("originalMultiplier")) obj.optDouble("originalMultiplier").takeIf { it.isFinite() } else null,
+                billingNote = obj.optString("billingNote"),
+                reasoningEfforts = efforts,
+                defaultEffort = obj.optString("defaultEffort").takeIf(String::isNotBlank),
+                function = obj.optString("function"),
+                configName = obj.optString("configName"),
+                maxMode = obj.optBoolean("maxMode", false),
+                maxContextWindow = obj.optInt("maxContextWindow", 0),
+                maxModeOutputTokens = obj.optInt("maxModeOutputTokens", 0),
+                enabled = obj.optBoolean("enabled", true),
+                fetchedAt = obj.optLong("fetchedAt", System.currentTimeMillis()),
+            )
+        }
+    }
+}
+
+data class AppSettings(
+    val gatewayPort: Int = 7799,
+    val keyEnabled: Boolean = false,
+    val localKey: String = "",
+    val themeMode: String = "system",
+    val reduceTransparency: Boolean = false,
+    val glassDiffusion: Float = 0.5f,
+    val loggingEnabled: Boolean = true,
+    val logRetentionDays: Int = 7,
+    val routingStrategy: String = "round_robin",
+    val stickyEnabled: Boolean = true,
+    val stickyTtlMinutes: Int = 30,
+    val responseCacheEnabled: Boolean = false,
+    val responseCacheTtlSeconds: Int = 300,
+    val responseCacheMaxEntries: Int = 64,
+    val requestTimeoutSeconds: Int = 120,
+    val maxRetries: Int = 3,
+    val autoCheckinEnabled: Boolean = false,
+    val floatingWindowEnabled: Boolean = false,
+    val whitelistOnly: Boolean = true,
+    val fallbackModelsEnabled: Boolean = true,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("gatewayPort", gatewayPort)
+        put("keyEnabled", keyEnabled)
+        put("localKey", localKey)
+        put("themeMode", themeMode)
+        put("reduceTransparency", reduceTransparency)
+        put("glassDiffusion", glassDiffusion.toDouble())
+        put("loggingEnabled", loggingEnabled)
+        put("logRetentionDays", logRetentionDays)
+        put("routingStrategy", routingStrategy)
+        put("stickyEnabled", stickyEnabled)
+        put("stickyTtlMinutes", stickyTtlMinutes)
+        put("responseCacheEnabled", responseCacheEnabled)
+        put("responseCacheTtlSeconds", responseCacheTtlSeconds)
+        put("responseCacheMaxEntries", responseCacheMaxEntries)
+        put("requestTimeoutSeconds", requestTimeoutSeconds)
+        put("maxRetries", maxRetries)
+        put("autoCheckinEnabled", autoCheckinEnabled)
+        put("floatingWindowEnabled", floatingWindowEnabled)
+        put("whitelistOnly", whitelistOnly)
+        put("fallbackModelsEnabled", fallbackModelsEnabled)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): AppSettings = AppSettings(
+            gatewayPort = obj.optInt("gatewayPort", 7799).coerceIn(1024, 65535),
+            keyEnabled = obj.optBoolean("keyEnabled", false),
+            localKey = obj.optString("localKey"),
+            themeMode = obj.optString("themeMode", "system"),
+            reduceTransparency = obj.optBoolean("reduceTransparency", false),
+            glassDiffusion = obj.optDouble("glassDiffusion", 0.5).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0.5f },
+            loggingEnabled = obj.optBoolean("loggingEnabled", true),
+            logRetentionDays = obj.optInt("logRetentionDays", 7).coerceIn(1, 90),
+            routingStrategy = obj.optString("routingStrategy", "round_robin"),
+            stickyEnabled = obj.optBoolean("stickyEnabled", true),
+            stickyTtlMinutes = obj.optInt("stickyTtlMinutes", 30).coerceIn(1, 1440),
+            responseCacheEnabled = obj.optBoolean("responseCacheEnabled", false),
+            responseCacheTtlSeconds = obj.optInt("responseCacheTtlSeconds", 300).coerceIn(5, 86400),
+            responseCacheMaxEntries = obj.optInt("responseCacheMaxEntries", 64).coerceIn(1, 512),
+            requestTimeoutSeconds = obj.optInt("requestTimeoutSeconds", 120).coerceIn(10, 600),
+            maxRetries = obj.optInt("maxRetries", 3).coerceIn(0, 6),
+            autoCheckinEnabled = obj.optBoolean("autoCheckinEnabled", false),
+            floatingWindowEnabled = obj.optBoolean("floatingWindowEnabled", false),
+            whitelistOnly = obj.optBoolean("whitelistOnly", true),
+            fallbackModelsEnabled = obj.optBoolean("fallbackModelsEnabled", true),
+        )
+    }
+}
+
+data class GatewayLog(
+    val id: String = UUID.randomUUID().toString(),
+    val timestamp: Long = System.currentTimeMillis(),
+    val endpoint: String = "",
+    val channel: String = "",
+    val model: String = "",
+    val accountId: String = "",
+    val ok: Boolean = true,
+    val statusCode: Int = 200,
+    val error: String = "",
+    val message: String = "",
+    val durationMs: Long = 0L,
+    val ttftMs: Long = 0L,
+    val tps: Double = 0.0,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0,
+    val cachedTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
+    val reasoningTokens: Int = 0,
+    val cacheHitRate: Double = 0.0,
+    val stream: Boolean = false,
+    val kind: String = "call",
+    val cacheHit: Boolean = false,
+    /** 上游未提供任何缓存字段时为 true（显示“未知”而不是 0）。 */
+    val cacheUnknown: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("timestamp", timestamp)
+        put("endpoint", endpoint)
+        put("channel", channel)
+        put("model", model)
+        put("accountId", accountId)
+        put("ok", ok)
+        put("statusCode", statusCode)
+        put("error", error)
+        put("message", message)
+        put("durationMs", durationMs)
+        put("ttftMs", ttftMs)
+        put("tps", tps)
+        put("promptTokens", promptTokens)
+        put("completionTokens", completionTokens)
+        put("totalTokens", totalTokens)
+        put("cachedTokens", cachedTokens)
+        put("cacheWriteTokens", cacheWriteTokens)
+        put("reasoningTokens", reasoningTokens)
+        put("cacheHitRate", cacheHitRate)
+        put("stream", stream)
+        put("kind", kind)
+        put("cacheHit", cacheHit)
+        put("cacheUnknown", cacheUnknown)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): GatewayLog = GatewayLog(
+            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+            timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
+            endpoint = obj.optString("endpoint"),
+            channel = obj.optString("channel"),
+            model = obj.optString("model"),
+            accountId = obj.optString("accountId"),
+            ok = obj.optBoolean("ok", true),
+            statusCode = obj.optInt("statusCode", 200),
+            error = obj.optString("error"),
+            message = obj.optString("message"),
+            durationMs = obj.optLong("durationMs", 0L),
+            ttftMs = obj.optLong("ttftMs", 0L),
+            tps = obj.optDouble("tps", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            promptTokens = obj.optInt("promptTokens", 0),
+            completionTokens = obj.optInt("completionTokens", 0),
+            totalTokens = obj.optInt("totalTokens", 0),
+            cachedTokens = obj.optInt("cachedTokens", 0),
+            cacheWriteTokens = obj.optInt("cacheWriteTokens", 0),
+            reasoningTokens = obj.optInt("reasoningTokens", 0),
+            cacheHitRate = obj.optDouble("cacheHitRate", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            stream = obj.optBoolean("stream", false),
+            kind = obj.optString("kind", "call"),
+            cacheHit = obj.optBoolean("cacheHit", false),
+            cacheUnknown = obj.optBoolean("cacheUnknown", false),
+        )
+    }
+}
+
+data class GatewayStats(
+    val startedAt: Long = System.currentTimeMillis(),
+    val totalRequests: Long = 0L,
+    val successRequests: Long = 0L,
+    val failedRequests: Long = 0L,
+    val promptTokens: Long = 0L,
+    val completionTokens: Long = 0L,
+    val cachedTokens: Long = 0L,
+    val totalDurationMs: Long = 0L,
+    val totalTtftMs: Long = 0L,
+    val ttftSamples: Long = 0L,
+) {
+    val successRate: Double
+        get() = if (totalRequests <= 0) 0.0 else successRequests.toDouble() / totalRequests
+    val avgTtftMs: Long
+        get() = if (ttftSamples <= 0) 0L else totalTtftMs / ttftSamples
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("startedAt", startedAt)
+        put("totalRequests", totalRequests)
+        put("successRequests", successRequests)
+        put("failedRequests", failedRequests)
+        put("promptTokens", promptTokens)
+        put("completionTokens", completionTokens)
+        put("cachedTokens", cachedTokens)
+        put("totalDurationMs", totalDurationMs)
+        put("totalTtftMs", totalTtftMs)
+        put("ttftSamples", ttftSamples)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): GatewayStats = GatewayStats(
+            startedAt = obj.optLong("startedAt", System.currentTimeMillis()),
+            totalRequests = obj.optLong("totalRequests", 0L),
+            successRequests = obj.optLong("successRequests", 0L),
+            failedRequests = obj.optLong("failedRequests", 0L),
+            promptTokens = obj.optLong("promptTokens", 0L),
+            completionTokens = obj.optLong("completionTokens", 0L),
+            cachedTokens = obj.optLong("cachedTokens", 0L),
+            totalDurationMs = obj.optLong("totalDurationMs", 0L),
+            totalTtftMs = obj.optLong("totalTtftMs", 0L),
+            ttftSamples = obj.optLong("ttftSamples", 0L),
+        )
+    }
+}
+
+data class AuthSession(
+    val state: String = "",
+    val authUrl: String = "",
+    val machineId: String = "",
+    val deviceId: String = "",
+)
+
+data class CheckinStatus(
+    val active: Boolean = true,
+    val todayCheckedIn: Boolean = false,
+    val dailyCredit: Double = 0.0,
+    val totalCredits: Double = 0.0,
+    val streakDays: Int = 0,
+    val message: String = "",
+    val claimable: Boolean = false,
+    val needsCaptcha: Boolean = false,
+)
+
+data class CheckinResult(
+    val ok: Boolean,
+    val alreadyCheckedIn: Boolean = false,
+    val credit: Double = 0.0,
+    val streakDays: Int = 0,
+    val message: String = "",
+    val needsCaptcha: Boolean = false,
+)
+
+data class ChatMessage(
+    val role: String,
+    val content: String = "",
+    val reasoningContent: String = "",
+    val toolCalls: List<ChatToolCall> = emptyList(),
+    val toolCallId: String = "",
+    val name: String = "",
+    /** Raw JSON array for multimodal OpenAI content parts; null means use [content]. */
+    val rawContentJson: String? = null,
+)
+
+data class ChatToolCall(
+    val id: String = "",
+    val name: String = "",
+    val arguments: String = "{}",
+)
+
+data class ChatTool(
+    val name: String,
+    val description: String = "",
+    val parametersJson: String = "{}",
+)
+
+data class ChatRequest(
+    val messages: List<ChatMessage>,
+    val tools: List<ChatTool> = emptyList(),
+    val toolChoice: String? = null,
+    val maxTokens: Int? = null,
+    val temperature: Double? = null,
+    val topP: Double? = null,
+    val stop: List<String> = emptyList(),
+    val reasoningEffort: String? = null,
+    val sessionKey: String = "shared",
+    val promptCacheKey: String? = null,
+)
+
+data class TokenUsage(
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0,
+    val cachedTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
+    val reasoningTokens: Int = 0,
+    /** 上游未给出缓存数据（或 TRAE 返回 0/0 且结算记录未能补回）时为 true。 */
+    val cacheUnknown: Boolean = false,
+) {
+    val cacheHitRate: Double
+        get() = if (promptTokens <= 0) 0.0 else cachedTokens.toDouble() / promptTokens.toDouble()
+}
+
+/** 渠道可用额度快照：原始数值 + 展示文本（格式化会舍入，不能反解）。 */
+data class QuotaSnapshot(
+    val amount: Double,
+    val unit: String,
+    val text: String,
+)
+
+data class ChatDelta(
+    val content: String = "",
+    val reasoning: String = "",
+    val toolCallIndex: Int = -1,
+    val toolCallId: String = "",
+    val toolCallName: String = "",
+    val toolArgumentsDelta: String = "",
+    val finishReason: String? = null,
+)
+
+data class ChatResult(
+    val ok: Boolean,
+    val text: String = "",
+    val reasoning: String = "",
+    val toolCalls: List<ChatToolCall> = emptyList(),
+    val finishReason: String = "stop",
+    val usage: TokenUsage = TokenUsage(),
+    val error: String = "",
+    val statusCode: Int = 200,
+    val ttftMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val channel: String = "",
+    val model: String = "",
+    val accountId: String = "",
+)
+
+data class WorkBuddyToken(
+    val accessToken: String,
+    val refreshToken: String = "",
+    val expiresAt: Long = 0L,
+    val refreshExpiresAt: Long = 0L,
+    val domain: String = "",
+)
+
+fun sha256Hex(text: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
+fun sha256Bytes(text: String): ByteArray = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+
+fun sha256Raw(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+
+fun fmt(value: Double): String {
+    if (!value.isFinite()) return "1"
+    val rounded = kotlin.math.round(value * 100.0) / 100.0
+    return if (rounded == rounded.toLong().toDouble()) rounded.toLong().toString() else rounded.toString()
+}
+
+fun parseJwtPayload(token: String): JSONObject? {
+    val parts = token.split('.')
+    if (parts.size < 2) return null
+    return try {
+        val decoded = Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        JSONObject(String(decoded, Charsets.UTF_8))
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+fun jwtExpMs(token: String): Long {
+    val exp = parseJwtPayload(token)?.optLong("exp", 0L) ?: 0L
+    return if (exp > 1_000_000_000_000L) exp else exp * 1000L
+}
+
+fun jwtIatMs(token: String): Long {
+    val iat = parseJwtPayload(token)?.optLong("iat", 0L) ?: 0L
+    return if (iat > 1_000_000_000_000L) iat else iat * 1000L
+}
+
+fun jwtSub(token: String): String = parseJwtPayload(token)?.optString("sub").orEmpty()
+
+fun looksLikeJwt(text: String): Boolean {
+    val parts = text.trim().split('.')
+    return parts.size == 3 && parts.all { it.length >= 8 && it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' } }
+}

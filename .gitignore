@@ -1,0 +1,32 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+
+# Debug / release signing material (never commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing.properties
+.env
+
+# Build outputs / local reference clones
+*.apk
+*.aab
+dist/
+upstream/
+jni-build/
+third_party/glasmio/.gradle/
+third_party/glasmio/build/
+third_party/glasmio/*/build/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
