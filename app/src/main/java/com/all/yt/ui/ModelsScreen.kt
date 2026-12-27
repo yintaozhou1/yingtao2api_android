@@ -1,5 +1,6 @@
 package com.all.yt.ui
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CornerSize
@@ -11,20 +12,32 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
 import com.all.yt.data.Channel
 import com.all.yt.data.ModelInfo
+import com.all.yt.net.ModelProbeResult
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.core.LocalGlasmioShapes
 import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
+import kotlinx.coroutines.launch
+
+private val ModelActionTouchSize = (48f / GLOBAL_SCALE).dp
+
+private data class ProbeDetails(val modelName: String, val message: String, val modelKey: String)
 
 @Composable
-fun ModelsScreen(
+internal fun ModelsScreen(
     entryKey: Any,
     padding: PaddingValues,
     bottomPadding: Dp,
@@ -38,7 +51,38 @@ fun ModelsScreen(
     onSelectAll: (String?, Boolean) -> Unit,
     onInvert: (String?) -> Unit,
     onSync: (String) -> Unit,
+    onProbe: suspend (ModelInfo) -> ModelProbeResult,
 ) {
+    val scope = rememberCoroutineScope()
+    val probeResults = remember { mutableStateMapOf<String, ModelProbeResult>() }
+    var probingKey by remember { mutableStateOf<String?>(null) }
+    var details by remember { mutableStateOf<ProbeDetails?>(null) }
+    var detailsVisible by remember { mutableStateOf(false) }
+    val currentModels by rememberUpdatedState(models)
+    val currentProbe by rememberUpdatedState(onProbe)
+
+    fun runProbe(model: ModelInfo) {
+        if (probingKey != null) return
+        probingKey = model.key
+        probeResults.remove(model.key)
+        scope.launch {
+            try {
+                val result = currentProbe(model)
+                if (currentModels.any { it.key == model.key }) probeResults[model.key] = result
+            } finally {
+                probingKey = null
+            }
+        }
+    }
+
+    LaunchedEffect(models) {
+        if (probeResults.isNotEmpty()) {
+            val currentKeys = models.mapTo(HashSet()) { it.key }
+            (probeResults.keys - currentKeys).forEach { probeResults.remove(it) }
+        }
+        if (detailsVisible && models.none { it.key == details?.modelKey }) detailsVisible = false
+    }
+
     val modelsByChannel = remember(models) { models.groupBy { it.channel } }
     val activeAccountsByChannel = remember(accounts) {
         accounts.filter { !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }.groupBy { it.channel }
@@ -186,7 +230,7 @@ fun ModelsScreen(
 
                     if (channelModels.isEmpty()) {
                         Text(
-                            text = if (!hasActiveAccount) "登录账号后自动获取模型" else "暂无模型，点击右上角同步",
+                            text = if (!hasActiveAccount) "登录账号后自动获取模型" else "暂无模型，点击同步",
                             style = IosTypography.footnote,
                             color = GlasmioTheme.colors.secondaryContent,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
@@ -224,17 +268,24 @@ fun ModelsScreen(
                     val background = GlasmioTheme.colors.elevatedBackground
                     val shape = if (index == channelModels.lastIndex) lastShape else RectangleShape
                     GlasmioGroupedList(modifier = Modifier.glasmioControlBackground(background, shape), framed = false) {
-                        GlasmioListRow(
-                            title = model.displayName,
+                        val result = probeResults[model.key]
+                        val running = probingKey == model.key
+                        ModelCatalogRow(
+                            model = model,
                             subtitle = subtitle,
-                            systemName = if (model.supportsImages) "photo" else "cube",
                             showTopSeparator = index > 0,
-                            trailing = {
-                                GlasmioSwitch(
-                                    checked = model.enabled,
-                                    onCheckedChange = { onSetModelEnabled(model.key, it) },
-                                )
+                            result = result,
+                            running = running,
+                            canStart = probingKey == null,
+                            onProbeClick = {
+                                if (result == null) {
+                                    runProbe(model)
+                                } else {
+                                    details = ProbeDetails(model.displayName, result.detailText(), model.key)
+                                    detailsVisible = true
+                                }
                             },
+                            onCheckedChange = { onSetModelEnabled(model.key, it) },
                         )
                     }
                 }
@@ -254,5 +305,130 @@ fun ModelsScreen(
                 }
             }
         }
+    }
+
+    // Keep the dialog composed during exit so its glass surface can finish animating.
+    details?.let { selected ->
+        GlasmioAlertDialog(
+            title = "模型检测",
+            visible = detailsVisible,
+            onDismissRequest = { detailsVisible = false },
+            buttons = listOf(
+                GlasmioAlertButtonSpec("关闭", { detailsVisible = false }, GlasmioAlertButtonRole.Cancel),
+                GlasmioAlertButtonSpec("重测", {
+                    detailsVisible = false
+                    currentModels.firstOrNull { it.key == selected.modelKey }?.let(::runProbe)
+                }, enabled = probingKey == null),
+            ),
+        ) {
+            Column(Modifier.padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(selected.modelName, style = IosTypography.subheadline, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(selected.message, style = IosTypography.footnote, maxLines = 8, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+private fun ModelProbeResult.detailText(): String = when (this) {
+    is ModelProbeResult.Success -> "${if (reasoningFirst) "首推理 Token" else "首文本 Token"}：$elapsedMs ms"
+    is ModelProbeResult.Failure -> message
+}
+
+private enum class ProbeIcon { Idle, Running, Success, Failure }
+
+@Composable
+private fun ModelCatalogRow(
+    model: ModelInfo,
+    subtitle: String,
+    showTopSeparator: Boolean,
+    result: ModelProbeResult?,
+    running: Boolean,
+    canStart: Boolean,
+    onProbeClick: () -> Unit,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val colors = GlasmioTheme.colors
+    val palette = LocalCherryPalette.current
+    val statusText = when {
+        running -> "检测中…"
+        result is ModelProbeResult.Success -> result.detailText()
+        result is ModelProbeResult.Failure -> "检测失败 · 查看详情"
+        else -> "点按闪电检测首 Token"
+    }
+    val icon = when {
+        running -> ProbeIcon.Running
+        result is ModelProbeResult.Success -> ProbeIcon.Success
+        result is ModelProbeResult.Failure -> ProbeIcon.Failure
+        else -> ProbeIcon.Idle
+    }
+    val actionLabel = when {
+        running -> "正在检测 ${model.displayName}"
+        result != null -> "查看 ${model.displayName} 的检测结果"
+        else -> "检测 ${model.displayName} 的首 Token 延迟"
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val stacked = maxWidth < 345.dp || LocalDensity.current.fontScale >= 1.5f
+        val probeAction: @Composable () -> Unit = {
+            GlasmioIconButton(
+                onClick = onProbeClick,
+                size = ModelActionTouchSize,
+                enabled = !running && (canStart || result != null),
+                modifier = Modifier.semantics { contentDescription = actionLabel },
+            ) {
+                Crossfade(icon, label = "Model probe icon") { state ->
+                    when (state) {
+                        ProbeIcon.Running -> GlasmioActivityIndicator(size = 16.dp)
+                        ProbeIcon.Idle -> SfIcon("bolt", contentDescription = null, size = 18.dp, tint = colors.content)
+                        ProbeIcon.Success -> SfIcon("checkmark.circle", contentDescription = null, size = 18.dp, tint = palette.green)
+                        ProbeIcon.Failure -> SfIcon("exclamationmark.triangle", contentDescription = null, size = 18.dp, tint = colors.destructive)
+                    }
+                }
+            }
+        }
+        GlasmioListRow(
+            titleContent = {
+                Text(model.displayName, style = IosTypography.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            },
+            subtitleContent = {
+                Column(Modifier.fillMaxWidth().padding(end = 8.dp)) {
+                    Text(subtitle, style = IosTypography.footnote, color = colors.secondaryContent, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        statusText,
+                        modifier = Modifier.semantics { if (running || result != null) liveRegion = LiveRegionMode.Polite },
+                        style = IosTypography.caption1,
+                        color = when (result) {
+                            is ModelProbeResult.Success -> palette.green
+                            is ModelProbeResult.Failure -> colors.destructive
+                            null -> colors.secondaryContent
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            systemName = if (stacked) null else if (model.supportsImages) "photo" else "cube",
+            showTopSeparator = showTopSeparator,
+            trailing = {
+                val whitelistSwitch: @Composable () -> Unit = {
+                    GlasmioSwitch(
+                        checked = model.enabled,
+                        onCheckedChange = onCheckedChange,
+                        modifier = Modifier.heightIn(min = ModelActionTouchSize)
+                            .semantics { contentDescription = "${model.displayName} 白名单" },
+                    )
+                }
+                if (stacked) {
+                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        probeAction()
+                        whitelistSwitch()
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        probeAction()
+                        whitelistSwitch()
+                    }
+                }
+            },
+        )
     }
 }

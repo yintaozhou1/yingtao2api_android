@@ -27,6 +27,7 @@ import com.all.yt.data.Account
 import com.all.yt.data.AppRepository
 import com.all.yt.data.Channel
 import com.all.yt.net.ChannelApi
+import com.all.yt.net.ModelProbe
 import com.all.yt.net.RaccoonApi
 import com.all.yt.service.GatewayService
 import com.all.yt.ui.*
@@ -602,6 +603,7 @@ private fun CherryRoot() {
                             onSetModelEnabled = { modelKey, enabled -> repo.setModelEnabled(modelKey, enabled) },
                             onSelectAll = { channel, enabled -> repo.setAllModelsEnabled(channel, enabled) },
                             onInvert = { channel -> repo.invertModels(channel) },
+                            onProbe = { model -> ModelProbe.run(repo, model) },
                             onSync = { channel ->
                                 scope.launch {
                                     repo.syncModels(channel)
