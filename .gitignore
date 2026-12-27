@@ -22,6 +22,7 @@ signing.properties
 dist/
 upstream/
 jni-build/
+.agent-archive/
 third_party/glasmio/.gradle/
 third_party/glasmio/build/
 third_party/glasmio/*/build/
