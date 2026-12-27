@@ -8,6 +8,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -58,6 +62,17 @@ private val tabs = listOf(
 
 private val navigationItems = tabs.map { GlasmioTabItem(it.key, it.label, it.symbol) }
 
+/**
+ * 页签切换过渡：淡入淡出，时长 220ms 并用 FastOutSlowInEasing 缓动。
+ * 比默认 150ms 的线性淡入淡出更柔和，消除硬切感；不加缩放，避免重内容页在过渡帧多一层重绘。
+ */
+private const val TAB_TRANSITION_MILLIS = 220
+
+private fun AnimatedContentTransitionScope<*>.tabTransition(): ContentTransform {
+    val spec = tween<Float>(TAB_TRANSITION_MILLIS, easing = FastOutSlowInEasing)
+    return fadeIn(spec) togetherWith fadeOut(spec)
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,7 +105,13 @@ private fun CherryRoot() {
         GlasmioNavHeaderMotion(selected) { _, _, _ -> GlasmioNavigationOperation.Tab }
     }
     val bottomSafeInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom))
-    val bottomMargin = glasmioNavigationBarBottomMargin(bottomSafeInsets)
+    // 底栏玻璃与系统手势条之间固定留出 10dp 物理间距：库里的 glasmioNavigationBarBottomMargin
+    // 只保证不压住系统栏（系统 inset ≥ 20dp 时返回 0），玻璃会紧贴手势条，视觉上偏下。
+    // 这里按物理 dp 折算成页面 dp，保证页面留白与底栏位置同步抬高。
+    val bottomMargin = maxOf(
+        glasmioNavigationBarBottomMargin(bottomSafeInsets),
+        10.dp / GLOBAL_SCALE,
+    )
     // 底部导航栏单独用 0.96 的密度（页面 0.88）：高度按实际像素换算，
     // 页面底部留白跟着增加，两侧 gutter 保持原物理宽度，避免错位/穿模。
     val pageDensity = LocalDensity.current
@@ -506,9 +527,9 @@ private fun CherryRoot() {
             motion = motion,
             modifier = Modifier.fillMaxSize(),
             onBack = {},
-            transitionSpec = { fadeIn() togetherWith fadeOut() },
-            popTransitionSpec = { fadeIn() togetherWith fadeOut() },
-            predictivePopTransitionSpec = { fadeIn() togetherWith fadeOut() },
+            transitionSpec = { tabTransition() },
+            popTransitionSpec = { tabTransition() },
+            predictivePopTransitionSpec = { tabTransition() },
         ) { key ->
             NavEntry(key = key, contentKey = key) {
                 // NavEntry 会缓存内容闭包；在页面内读取最新布局参数，只订阅本页使用的状态。
