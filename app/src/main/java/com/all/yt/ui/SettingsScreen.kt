@@ -68,6 +68,8 @@ fun SettingsScreen(
     var keyError by remember { mutableStateOf("") }
     var clearConfirm by remember { mutableStateOf(false) }
     var diffusion by remember(settings.glassDiffusion) { mutableFloatStateOf(settings.glassDiffusion) }
+    var routingExpanded by rememberSaveable { mutableStateOf(false) }
+    var logsExpanded by rememberSaveable { mutableStateOf(false) }
     var themeExpanded by rememberSaveable { mutableStateOf(false) }
     var keepAliveExpanded by rememberSaveable { mutableStateOf(false) }
     var aboutExpanded by rememberSaveable { mutableStateOf(false) }
@@ -220,159 +222,179 @@ fun SettingsScreen(
             }
         }
 
-        item {
-            SectionTitle("模型分流与缓存粘性")
-            GlasmioCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.fillMaxWidth()) {
-                    GlasmioGroupedList(framed = false) {
-                        GlasmioListRow(
-                            title = "路由策略",
-                            subtitle = "同一渠道多账号时的选择方式",
-                            systemName = "arrow.triangle.branch",
-                            showTopSeparator = false,
+        item(key = "settings:routingExpanded") {
+            CollapsibleSectionHeader(
+                title = "模型分流与缓存粘性",
+                summary = buildString {
+                    append(if (settings.routingStrategy == "least_used") "最少使用" else "轮询")
+                    append(if (settings.stickyEnabled) " · 粘性开" else " · 粘性关")
+                    append(if (settings.responseCacheEnabled) " · 缓存开" else " · 缓存关")
+                },
+                expanded = routingExpanded,
+                onToggle = { routingExpanded = !routingExpanded },
+            )
+            if (routingExpanded) {
+                Spacer(Modifier.height(10.dp))
+                GlasmioCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.fillMaxWidth()) {
+                        GlasmioGroupedList(framed = false) {
+                            GlasmioListRow(
+                                title = "路由策略",
+                                subtitle = "同一渠道多账号时的选择方式",
+                                systemName = "arrow.triangle.branch",
+                                showTopSeparator = false,
+                            )
+                        }
+                        GlasmioSegmentedControl(
+                            items = listOf("round_robin" to "轮询", "least_used" to "最少使用"),
+                            selected = settings.routingStrategy,
+                            onSelected = { value -> onUpdate { it.copy(routingStrategy = value) } },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                         )
-                    }
-                    GlasmioSegmentedControl(
-                        items = listOf("round_robin" to "轮询", "least_used" to "最少使用"),
-                        selected = settings.routingStrategy,
-                        onSelected = { value -> onUpdate { it.copy(routingStrategy = value) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    )
-                    GlasmioGroupedList(framed = false) {
-                        GlasmioListRow(
-                            title = "缓存粘性",
-                            subtitle = "同一会话固定到同一账号，并发送 prompt_cache_key",
-                            systemName = "pin",
-                            trailing = { GlasmioSwitch(checked = settings.stickyEnabled, onCheckedChange = { v -> onUpdate { it.copy(stickyEnabled = v) } }) },
-                        )
-                        GlasmioListRow(
-                            title = "粘性有效期",
-                            subtitle = "默认 30 分钟；同一会话固定到同一账号的时长",
-                            systemName = "clock",
-                            trailing = {
-                                val options = remember(settings.stickyTtlMinutes) {
-                                    (listOf(5, 10, 30, 60, 120, 240, 480, 1440) + settings.stickyTtlMinutes).distinct().sorted()
-                                }
-                                GlasmioPopUpButton(
-                                    selected = settings.stickyTtlMinutes,
-                                    items = options,
-                                    onSelected = { v -> onUpdate { it.copy(stickyTtlMinutes = v.coerceIn(1, 1440)) } },
-                                    label = { v -> minutesLabel(v) },
-                                )
-                            },
-                        )
-                        GlasmioListRow(
-                            title = "本地响应缓存",
-                            subtitle = "对完全相同的非流式请求复用上游结果",
-                            systemName = "archivebox",
-                            trailing = { GlasmioSwitch(checked = settings.responseCacheEnabled, onCheckedChange = { v -> onUpdate { it.copy(responseCacheEnabled = v) } }) },
-                        )
-                        GlasmioListRow(
-                            title = "缓存有效期",
-                            subtitle = "默认 300 秒（5 分钟）",
-                            systemName = "timer",
-                            trailing = {
-                                val options = remember(settings.responseCacheTtlSeconds) {
-                                    (listOf(5, 30, 60, 300, 900, 1800, 3600, 21600, 86400) + settings.responseCacheTtlSeconds).distinct().sorted()
-                                }
-                                GlasmioPopUpButton(
-                                    selected = settings.responseCacheTtlSeconds,
-                                    items = options,
-                                    onSelected = { v -> onUpdate { it.copy(responseCacheTtlSeconds = v.coerceIn(5, 86400)) } },
-                                    label = { v -> secondsLabel(v) },
-                                )
-                            },
-                        )
-                        GlasmioListRow(
-                            title = "缓存条目上限",
-                            subtitle = "默认 64 条",
-                            systemName = "list.number",
-                            trailing = {
-                                val options = remember(settings.responseCacheMaxEntries) {
-                                    (listOf(8, 16, 32, 64, 128, 256, 512) + settings.responseCacheMaxEntries).distinct().sorted()
-                                }
-                                GlasmioPopUpButton(
-                                    selected = settings.responseCacheMaxEntries,
-                                    items = options,
-                                    onSelected = { v -> onUpdate { it.copy(responseCacheMaxEntries = v.coerceIn(1, 512)) } },
-                                    label = { v -> "$v 条" },
-                                )
-                            },
-                        )
-                        GlasmioListRow(
-                            title = "请求超时",
-                            subtitle = "默认 120 秒",
-                            systemName = "hourglass",
-                            trailing = {
-                                val options = remember(settings.requestTimeoutSeconds) {
-                                    (listOf(10, 30, 60, 120, 180, 300, 600) + settings.requestTimeoutSeconds).distinct().sorted()
-                                }
-                                GlasmioPopUpButton(
-                                    selected = settings.requestTimeoutSeconds,
-                                    items = options,
-                                    onSelected = { v -> onUpdate { it.copy(requestTimeoutSeconds = v.coerceIn(10, 600)) } },
-                                    label = { v -> "$v 秒" },
-                                )
-                            },
-                        )
-                        GlasmioListRow(
-                            title = "最大重试次数",
-                            subtitle = "按账号池轮换；最多尝试次数（含首次），默认 3 次，已输出流式内容后不重试",
-                            systemName = "arrow.clockwise",
-                            trailing = {
-                                val options = remember(settings.maxRetries) {
-                                    (listOf(1, 2, 3, 4, 5, 6) + settings.maxRetries).distinct().sorted()
-                                }
-                                GlasmioPopUpButton(
-                                    selected = settings.maxRetries,
-                                    items = options,
-                                    onSelected = { v -> onUpdate { it.copy(maxRetries = v.coerceIn(0, 6)) } },
-                                    label = { v -> "$v 次" },
-                                )
-                            },
-                        )
-                        GlasmioListRow(
-                            title = "上游失败时使用内置模型清单",
-                            subtitle = "目录拉取失败时保留 fallback 模型，便于先跑通",
-                            systemName = "list.bullet",
-                            trailing = { GlasmioSwitch(checked = settings.fallbackModelsEnabled, onCheckedChange = { v -> onUpdate { it.copy(fallbackModelsEnabled = v) } }) },
-                        )
+                        GlasmioGroupedList(framed = false) {
+                            GlasmioListRow(
+                                title = "缓存粘性",
+                                subtitle = "同一会话固定到同一账号，并发送 prompt_cache_key",
+                                systemName = "pin",
+                                trailing = { GlasmioSwitch(checked = settings.stickyEnabled, onCheckedChange = { v -> onUpdate { it.copy(stickyEnabled = v) } }) },
+                            )
+                            GlasmioListRow(
+                                title = "粘性有效期",
+                                subtitle = "默认 30 分钟；同一会话固定到同一账号的时长",
+                                systemName = "clock",
+                                trailing = {
+                                    val options = remember(settings.stickyTtlMinutes) {
+                                        (listOf(5, 10, 30, 60, 120, 240, 480, 1440) + settings.stickyTtlMinutes).distinct().sorted()
+                                    }
+                                    GlasmioPopUpButton(
+                                        selected = settings.stickyTtlMinutes,
+                                        items = options,
+                                        onSelected = { v -> onUpdate { it.copy(stickyTtlMinutes = v.coerceIn(1, 1440)) } },
+                                        label = { v -> minutesLabel(v) },
+                                    )
+                                },
+                            )
+                            GlasmioListRow(
+                                title = "本地响应缓存",
+                                subtitle = "对完全相同的非流式请求复用上游结果",
+                                systemName = "archivebox",
+                                trailing = { GlasmioSwitch(checked = settings.responseCacheEnabled, onCheckedChange = { v -> onUpdate { it.copy(responseCacheEnabled = v) } }) },
+                            )
+                            GlasmioListRow(
+                                title = "缓存有效期",
+                                subtitle = "默认 300 秒（5 分钟）",
+                                systemName = "timer",
+                                trailing = {
+                                    val options = remember(settings.responseCacheTtlSeconds) {
+                                        (listOf(5, 30, 60, 300, 900, 1800, 3600, 21600, 86400) + settings.responseCacheTtlSeconds).distinct().sorted()
+                                    }
+                                    GlasmioPopUpButton(
+                                        selected = settings.responseCacheTtlSeconds,
+                                        items = options,
+                                        onSelected = { v -> onUpdate { it.copy(responseCacheTtlSeconds = v.coerceIn(5, 86400)) } },
+                                        label = { v -> secondsLabel(v) },
+                                    )
+                                },
+                            )
+                            GlasmioListRow(
+                                title = "缓存条目上限",
+                                subtitle = "默认 64 条",
+                                systemName = "list.number",
+                                trailing = {
+                                    val options = remember(settings.responseCacheMaxEntries) {
+                                        (listOf(8, 16, 32, 64, 128, 256, 512) + settings.responseCacheMaxEntries).distinct().sorted()
+                                    }
+                                    GlasmioPopUpButton(
+                                        selected = settings.responseCacheMaxEntries,
+                                        items = options,
+                                        onSelected = { v -> onUpdate { it.copy(responseCacheMaxEntries = v.coerceIn(1, 512)) } },
+                                        label = { v -> "$v 条" },
+                                    )
+                                },
+                            )
+                            GlasmioListRow(
+                                title = "请求超时",
+                                subtitle = "默认 120 秒",
+                                systemName = "hourglass",
+                                trailing = {
+                                    val options = remember(settings.requestTimeoutSeconds) {
+                                        (listOf(10, 30, 60, 120, 180, 300, 600) + settings.requestTimeoutSeconds).distinct().sorted()
+                                    }
+                                    GlasmioPopUpButton(
+                                        selected = settings.requestTimeoutSeconds,
+                                        items = options,
+                                        onSelected = { v -> onUpdate { it.copy(requestTimeoutSeconds = v.coerceIn(10, 600)) } },
+                                        label = { v -> "$v 秒" },
+                                    )
+                                },
+                            )
+                            GlasmioListRow(
+                                title = "最大重试次数",
+                                subtitle = "按账号池轮换；最多尝试次数（含首次），默认 3 次，已输出流式内容后不重试",
+                                systemName = "arrow.clockwise",
+                                trailing = {
+                                    val options = remember(settings.maxRetries) {
+                                        (listOf(1, 2, 3, 4, 5, 6) + settings.maxRetries).distinct().sorted()
+                                    }
+                                    GlasmioPopUpButton(
+                                        selected = settings.maxRetries,
+                                        items = options,
+                                        onSelected = { v -> onUpdate { it.copy(maxRetries = v.coerceIn(0, 6)) } },
+                                        label = { v -> "$v 次" },
+                                    )
+                                },
+                            )
+                            GlasmioListRow(
+                                title = "上游失败时使用内置模型清单",
+                                subtitle = "目录拉取失败时保留 fallback 模型，便于先跑通",
+                                systemName = "list.bullet",
+                                trailing = { GlasmioSwitch(checked = settings.fallbackModelsEnabled, onCheckedChange = { v -> onUpdate { it.copy(fallbackModelsEnabled = v) } }) },
+                            )
+                        }
                     }
                 }
             }
         }
 
-        item {
-            SectionTitle("日志")
-            GlasmioCard(Modifier.fillMaxWidth()) {
-                GlasmioGroupedList(framed = false) {
-                    GlasmioListRow(
-                        title = "记录调用日志",
-                        subtitle = "默认开启并持久化到应用私有目录",
-                        systemName = "doc.text",
-                        showTopSeparator = false,
-                        trailing = { GlasmioSwitch(checked = settings.loggingEnabled, onCheckedChange = { v -> onUpdate { it.copy(loggingEnabled = v) } }) },
-                    )
-                    GlasmioListRow(
-                        title = "最长保留天数",
-                        subtitle = "默认 7 天；当前 ${settings.logRetentionDays} 天",
-                        systemName = "clock",
-                        trailing = {
-                            val options = remember(settings.logRetentionDays) {
-                                (listOf(1, 3, 7, 14, 30, 90) + settings.logRetentionDays).distinct().sorted()
-                            }
-                            GlasmioPopUpButton(
-                                selected = settings.logRetentionDays,
-                                items = options,
-                                onSelected = { v ->
-                                    val days = v.coerceIn(1, 90)
-                                    onUpdate { it.copy(logRetentionDays = days) }
-                                    repo.pruneLogs()
-                                },
-                                label = { v -> "$v 天" },
-                            )
-                        },
-                    )
+        item(key = "settings:logsExpanded") {
+            CollapsibleSectionHeader(
+                title = "日志",
+                summary = if (settings.loggingEnabled) "调用日志开 · 保留 ${settings.logRetentionDays} 天" else "调用日志关",
+                expanded = logsExpanded,
+                onToggle = { logsExpanded = !logsExpanded },
+            )
+            if (logsExpanded) {
+                Spacer(Modifier.height(10.dp))
+                GlasmioCard(Modifier.fillMaxWidth()) {
+                    GlasmioGroupedList(framed = false) {
+                        GlasmioListRow(
+                            title = "记录调用日志",
+                            subtitle = "默认开启并持久化到应用私有目录",
+                            systemName = "doc.text",
+                            showTopSeparator = false,
+                            trailing = { GlasmioSwitch(checked = settings.loggingEnabled, onCheckedChange = { v -> onUpdate { it.copy(loggingEnabled = v) } }) },
+                        )
+                        GlasmioListRow(
+                            title = "最长保留天数",
+                            subtitle = "默认 7 天；当前 ${settings.logRetentionDays} 天",
+                            systemName = "clock",
+                            trailing = {
+                                val options = remember(settings.logRetentionDays) {
+                                    (listOf(1, 3, 7, 14, 30, 90) + settings.logRetentionDays).distinct().sorted()
+                                }
+                                GlasmioPopUpButton(
+                                    selected = settings.logRetentionDays,
+                                    items = options,
+                                    onSelected = { v ->
+                                        val days = v.coerceIn(1, 90)
+                                        onUpdate { it.copy(logRetentionDays = days) }
+                                        repo.pruneLogs()
+                                    },
+                                    label = { v -> "$v 天" },
+                                )
+                            },
+                        )
+                    }
                 }
             }
         }
