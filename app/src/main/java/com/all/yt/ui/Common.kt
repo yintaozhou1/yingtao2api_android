@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -35,6 +36,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -156,44 +158,65 @@ fun AnimatedSection(
     }
 }
 
-/** 可折叠分组的标题卡片：整卡可点，折叠时展示一行摘要，箭头随展开状态旋转。 */
+/**
+ * 可折叠设置分组：标题与展开内容位于同一张卡片中。
+ * 展开时标题行与首个功能项之间有一条明确的 0.5dp 分隔线，且首行 showTopSeparator=false 不重复画线。
+ */
 @Composable
 fun CollapsibleSectionHeader(
     title: String,
     summary: String,
     expanded: Boolean,
     onToggle: () -> Unit,
+    content: @Composable (() -> Unit)? = null,
 ) {
-    GlasmioCard(
-        modifier = Modifier.fillMaxWidth(),
-        onClick = onToggle,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = IosTypography.title3,
-                    fontWeight = FontWeight.SemiBold,
-                    color = GlasmioTheme.colors.content,
-                )
-                if (!expanded && summary.isNotBlank()) {
+    GlasmioCard(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .clickable(role = Role.Button, onClick = onToggle)
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        text = summary,
-                        style = IosTypography.footnote,
-                        color = GlasmioTheme.colors.secondaryContent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = title,
+                        style = IosTypography.title3,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GlasmioTheme.colors.content,
                     )
+                    if (!expanded && summary.isNotBlank()) {
+                        Text(
+                            text = summary,
+                            style = IosTypography.footnote,
+                            color = GlasmioTheme.colors.secondaryContent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                RotatingChevron(
+                    expanded = expanded,
+                    contentDescription = if (expanded) "收起" else "展开",
+                )
+            }
+            if (content != null) {
+                AnimatedSection(expanded = expanded) {
+                    Column(Modifier.fillMaxWidth()) {
+                        // 标题行下方明确分隔线（左右留白对齐分组列表标准分隔线）
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .padding(start = 20.dp)
+                                .height(0.5.dp)
+                                .background(GlasmioTheme.colors.separator),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        content()
+                        Spacer(Modifier.height(4.dp))
+                    }
                 }
             }
-            RotatingChevron(
-                expanded = expanded,
-                contentDescription = if (expanded) "收起" else "展开",
-            )
         }
     }
 }
