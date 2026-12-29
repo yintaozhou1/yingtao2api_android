@@ -6,13 +6,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.Image
 import androidx.compose.material3.Text
+import androidx.compose.ui.res.painterResource
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.compositeOver
+
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.text.style.TextOverflow
 import io.github.neoruaa.glasmio.core.LocalGlasmioShapes
@@ -67,14 +71,6 @@ fun GatewayScreen(
         onScrollState = onScrollState,
         navScrollConnection = navScrollConnection,
     ) {
-        item {
-            Text(
-                text = "仅适配 WorkBuddy 国内/国际、TRAE 与 Raccoon（商汤）。登录成功后会自动拉取模型并参与网关路由。",
-                style = IosTypography.footnote,
-                color = GlasmioTheme.colors.secondaryContent,
-            )
-        }
-
         items(Channel.entries.size, key = { Channel.entries[it].id }) { index ->
             val channel = Channel.entries[index]
             val channelAccounts = accountsByChannel[channel.id].orEmpty()
@@ -83,42 +79,45 @@ fun GatewayScreen(
             val cardBusy = refreshBusy ?: checkinBusy
             val accent = Color(android.graphics.Color.parseColor(channel.accentHex))
             val colors = GlasmioTheme.colors
-            // 深色背景下把图标前景色调亮一档，避免深蓝图标压在深蓝底上看不清。
-            val accentInk = if (colors.isDark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.28f) else accent
+            val borderAccent = if (channel == Channel.TRAE) Color(0xFF1FBA6B) else accent
+            // 只保留 Glasmio 原生卡片底色，用渠道强调色做边框区分；去掉顶条与色块铺底。
             val cardShape = LocalGlasmioShapes.current.medium
-            // 四个渠道各自的浅色 tint 底色（基于 elevatedBackground 不透明化），
-            // 同时用 glasmioControlBackground 让子级玻璃按钮采样到这张着色卡片本身。
-            val cardBackground = remember(channel.id, colors.elevatedBackground, colors.isDark, colors.groupedBackground) {
-                val tintAlpha = if (colors.isDark) 0.18f else 0.10f
-                val base = colors.elevatedBackground.compositeOver(colors.groupedBackground.copy(alpha = 1f))
-                accent.copy(alpha = tintAlpha).compositeOver(base)
-            }
+            val borderColor = borderAccent.copy(alpha = if (colors.isDark) 0.72f else 0.62f)
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val strokeWidthPx = with(density) { 1.2.dp.toPx() }
+            val cornerRadiusPx = with(density) { 26.dp.toPx() }
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .glasmioControlBackground(cardBackground, cardShape)
-                    .clip(cardShape)
-                    .border(0.5.dp, accent.copy(alpha = 0.28f), cardShape),
+                    // 在卡片内容绘制完成后再描边：不会被 GlasmioCard 的不透明底色盖住，四角圆弧完整。
+                    .drawWithContent {
+                        drawContent()
+                        val inset = strokeWidthPx / 2f
+                        drawRoundRect(
+                            color = borderColor,
+                            topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                            size = androidx.compose.ui.geometry.Size(size.width - inset * 2f, size.height - inset * 2f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(cornerRadiusPx - inset, cornerRadiusPx - inset),
+                            style = Stroke(width = strokeWidthPx),
+                        )
+                    },
             ) {
+              GlasmioCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth()) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .background(accent.copy(alpha = 0.85f)),
-                    )
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 14.dp, end = 12.dp, bottom = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 14.dp, end = 12.dp, bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        // 上游官方品牌 Logo（WorkBuddy 国内/国际官网 logo.svg、TRAE 官网绿色标志、Raccoon 官网浣熊标）
                         Box(
-                            Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(accent.copy(alpha = if (colors.isDark) 0.30f else 0.18f)),
+                            Modifier.size(38.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            SfIcon(channel.iconName, contentDescription = null, size = 19.dp, tint = accentInk)
+                            Image(
+                                painter = painterResource(id = channel.iconRes),
+                                contentDescription = "${channel.displayName} 图标",
+                                modifier = Modifier.size(38.dp),
+                            )
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f).padding(end = 8.dp)) {
@@ -159,6 +158,14 @@ fun GatewayScreen(
                     }
 
                     if (channelAccounts.isNotEmpty()) {
+                        // 标题行与账号区之间的明确分隔线（与下方分组列表对齐）。
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 68.dp)
+                                .height(0.5.dp)
+                                .background(colors.separator),
+                        )
                         GlasmioGroupedList(framed = false) {
                             channelAccounts.forEachIndexed { idx, account ->
                                 val status = buildString {
@@ -169,23 +176,27 @@ fun GatewayScreen(
                                     if (account.disabled) append(" · 已禁用")
                                     if (account.needsRelogin) append(" · 需重新登录")
                                 }
+                                // 账号前缀统一用「账号头像」（person.crop.circle 圆形人头像），
+                                // 不再复用渠道图标，避免与卡片标题的网关图标混淆。
                                 GlasmioListRow(
                                     title = account.displayLabel,
                                     subtitle = status,
                                     leading = {
-                                        val accountTint = if (account.needsRelogin) colors.destructive else accentInk
                                         Box(
                                             Modifier
                                                 .size(32.dp)
                                                 .clip(CircleShape)
-                                                .background(accountTint.copy(alpha = if (colors.isDark) 0.28f else 0.16f)),
+                                                .background(
+                                                    if (account.needsRelogin) colors.destructive.copy(alpha = 0.12f)
+                                                    else colors.secondaryContent.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                                                ),
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             SfIcon(
-                                                if (account.needsRelogin) "exclamationmark.triangle" else channel.iconName,
+                                                if (account.needsRelogin) "exclamationmark.triangle" else "person.crop.circle",
                                                 contentDescription = null,
-                                                size = 16.dp,
-                                                tint = accountTint,
+                                                size = 19.dp,
+                                                tint = if (account.needsRelogin) colors.destructive else colors.secondaryContent,
                                             )
                                         }
                                     },
@@ -195,23 +206,12 @@ fun GatewayScreen(
                                             onClick = { selectedAccountId = account.id },
                                             size = 32.dp,
                                         ) {
-                                            SfIcon("ellipsis", contentDescription = "账号操作", size = 16.dp, tint = GlasmioTheme.colors.secondaryContent)
+                                            SfIcon("ellipsis", contentDescription = "账号操作", size = 16.dp, tint = colors.secondaryContent)
                                         }
                                     },
                                 )
                             }
                         }
-                    } else {
-                        Text(
-                            text = when (channel) {
-                                Channel.RACCOON -> "点击下方按钮用系统浏览器打开 Raccoon 本地登录页，支持微信扫码与手机号短信登录。"
-                                Channel.TRAE -> "点击下方按钮用系统浏览器打开 TRAE 授权页；授权后浏览器回调本机回环地址并自动换取令牌。"
-                                else -> "点击下方按钮用系统浏览器打开 WorkBuddy 授权页；授权完成后自动轮询令牌与账号信息。"
-                            },
-                            style = IosTypography.footnote,
-                            color = GlasmioTheme.colors.secondaryContent,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-                        )
                     }
 
                     val statusText = channelStatus[channel.id]
@@ -240,7 +240,7 @@ fun GatewayScreen(
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).padding(top = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         GlasmioButton(
@@ -276,22 +276,7 @@ fun GatewayScreen(
                         }
                     }
                 }
-            }
-        }
-
-        item {
-            GlasmioCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                    Text("渠道备注", style = IosTypography.title3, fontWeight = FontWeight.SemiBold, color = GlasmioTheme.colors.content)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "WorkBuddy 国内版/国际版：系统浏览器授权（state 轮询），上游另支持国际版桌面端导入（Android 不适用）；支持粘贴凭据 JSON / JWT。\n" +
-                            "TRAE：系统浏览器授权 + 本机回环回调；签到使用派生设备号，遇到 9074 自动换代重试；上游 README 另列设备码/桌面端导入（3.9.1 打包实现中只有回环授权）。\n" +
-                            "Raccoon（商汤）：系统浏览器打开本地登录页，微信扫码或 +86 手机号短信登录（阿里云滑块）；每日 300 积分需滑块验证，一次性桌面登录奖励可单独领取。",
-                        style = IosTypography.footnote,
-                        color = GlasmioTheme.colors.secondaryContent,
-                    )
-                }
+              }
             }
         }
     }

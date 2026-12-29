@@ -10,12 +10,12 @@ enum class Channel(
     val id: String,
     val displayName: String,
     val accentHex: String,
-    val iconName: String,
+    val iconRes: Int,
 ) {
-    WORKBUDDY_CN("buddy", "WorkBuddy 国内版", "#2B6CFF", "briefcase.fill"),
-    WORKBUDDY_INTL("workbuddy", "WorkBuddy 国际版", "#00A6A6", "globe"),
-    TRAE("trae", "TRAE", "#7C4DFF", "terminal.fill"),
-    RACCOON("raccoon", "Raccoon 商汤", "#E86A33", "pawprint.fill");
+    WORKBUDDY_CN("buddy", "WorkBuddy 国内版", "#6C4DFF", com.all.yt.R.drawable.brand_wb_cn),
+    WORKBUDDY_INTL("workbuddy", "WorkBuddy 国际版", "#0EC8A9", com.all.yt.R.drawable.brand_wb_intl),
+    TRAE("trae", "TRAE", "#32F08C", com.all.yt.R.drawable.brand_trae),
+    RACCOON("raccoon", "Raccoon 商汤", "#E86A33", com.all.yt.R.drawable.brand_raccoon);
 
     companion object {
         fun fromId(id: String): Channel? = entries.firstOrNull { it.id == id }

@@ -102,36 +102,10 @@ internal fun ModelsScreen(
         navScrollConnection = navScrollConnection,
         itemSpacing = 0.dp,
     ) {
-        item(key = "logged-in-accounts") {
-            GlasmioCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
-                Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "已登录账号",
-                        style = IosTypography.title3,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GlasmioTheme.colors.content,
-                        modifier = Modifier.padding(start = 20.dp, top = 18.dp, end = 20.dp, bottom = 4.dp),
-                    )
-                    GlasmioGroupedList(framed = false) {
-                        Channel.entries.forEachIndexed { index, channel ->
-                            val channelAccounts = activeAccountsByChannel[channel.id].orEmpty()
-                            GlasmioListRow(
-                                title = channel.displayName,
-                                subtitle = if (channelAccounts.isEmpty()) "未登录" else channelAccounts.joinToString("、") { it.displayLabel },
-                                detail = channelAccounts.size.toString(),
-                                systemName = "person.fill",
-                                showTopSeparator = index > 0,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
         item(key = "upstream-models-title") {
             Text(
                 text = "上游模型与倍率",
-                modifier = Modifier.padding(top = 18.dp, bottom = 4.dp),
+                modifier = Modifier.padding(top = 20.dp, bottom = 4.dp),
                 style = IosTypography.title3,
                 fontWeight = FontWeight.SemiBold,
                 color = GlasmioTheme.colors.content,
