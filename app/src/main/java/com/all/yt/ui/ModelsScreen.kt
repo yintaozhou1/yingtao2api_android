@@ -50,6 +50,7 @@ internal fun ModelsScreen(
     navScrollConnection: NestedScrollConnection?,
     accounts: List<Account>,
     models: List<ModelInfo>,
+    syncingChannels: Set<String> = emptySet(),
     onSetModelEnabled: (String, Boolean) -> Unit,
     onSelectAll: (String?, Boolean) -> Unit,
     onInvert: (String?) -> Unit,
@@ -162,12 +163,20 @@ internal fun ModelsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        val isSyncing = channel.id in syncingChannels
                         GlasmioIconButton(
-                            onClick = { onSync(channel.id) },
+                            onClick = { if (!isSyncing) onSync(channel.id) },
                             size = 40.dp,
-                            enabled = hasActiveAccount,
+                            enabled = hasActiveAccount && !isSyncing,
                         ) {
-                            SfIcon("arrow.clockwise", contentDescription = "同步${channel.displayName}模型", size = 17.dp)
+                            // 点击后立即切换为加载指示器并禁用按钮，给用户明确的「正在刷新」视觉反馈。
+                            Crossfade(isSyncing, label = "channelSyncIcon") { busyState ->
+                                if (busyState) {
+                                    GlasmioActivityIndicator(size = 17.dp)
+                                } else {
+                                    SfIcon("arrow.clockwise", contentDescription = "同步${channel.displayName}模型", size = 17.dp)
+                                }
+                            }
                         }
                         Spacer(Modifier.width(4.dp))
                         // 与设置页折叠分组一致：裸箭头，不再套玻璃圆钮。

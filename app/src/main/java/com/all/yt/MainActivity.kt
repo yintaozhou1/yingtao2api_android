@@ -619,6 +619,7 @@ private fun CherryRoot() {
                     "models" -> {
                         val accounts by repo.accounts.collectAsState()
                         val models by repo.models.collectAsState()
+                        val busy by repo.busy.collectAsState()
                         ModelsScreen(
                             entryKey = key,
                             padding = currentPadding.value,
@@ -627,15 +628,32 @@ private fun CherryRoot() {
                             navScrollConnection = navScroll.nestedScrollConnection,
                             accounts = accounts,
                             models = models,
+                            syncingChannels = busy.keys
+                                .filter { it.startsWith("models:") }
+                                .mapTo(HashSet()) { it.removePrefix("models:") },
                             onSetModelEnabled = { modelKey, enabled -> repo.setModelEnabled(modelKey, enabled) },
                             onSelectAll = { channel, enabled -> repo.setAllModelsEnabled(channel, enabled) },
                             onInvert = { channel -> repo.invertModels(channel) },
                             onProbe = { model -> ModelProbe.run(repo, model) },
                             onSync = { channel ->
-                                scope.launch {
-                                    repo.syncModels(channel)
-                                        .onSuccess { repo.postNotice("模型同步完成：$it 个") }
-                                        .onFailure { repo.postNotice("模型同步失败：${it.message}") }
+                                // 双重防误触：busy 检查在点击瞬间完成（不等 Compose 重组），
+                                // repo.syncModels 内部再用 tryLock 保证不会并发或排队执行。
+                                val key = "models:$channel"
+                                if (!repo.busy.value.containsKey(key)) {
+                                    repo.setBusy(key, "同步模型…")
+                                    scope.launch {
+                                        try {
+                                            repo.syncModels(channel)
+                                                .onSuccess { repo.postNotice("模型同步完成：$it 个") }
+                                                .onFailure { e ->
+                                                    if (e !is AppRepository.ModelSyncInProgressException) {
+                                                        repo.postNotice("模型同步失败：${e.message}")
+                                                    }
+                                                }
+                                        } finally {
+                                            repo.setBusy(key, null)
+                                        }
+                                    }
                                 }
                             },
                         )

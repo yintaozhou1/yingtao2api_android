@@ -607,7 +607,16 @@ class AppRepository private constructor() {
     ): Result<Int> {
         val name = Channel.fromId(channel)?.displayName ?: channel
         val lock = syncLocks.forKey(channel)
-        return lock.withLock {
+        // 非阻塞抢占同步槽：同一渠道正在同步时直接失败返回「正在同步中」，
+        // 不在锁队列里排队（旧实现连续点 N 次会排队执行 N 次并弹出 N 个结果弹窗）。
+        if (!lock.tryLock()) {
+            return Result.failure(ModelSyncInProgressException("$name 模型正在同步中，请稍候"))
+        }
+        // 注意：tryLock() 成功后不能再调 lock.withLock —— Kotlin Mutex 不可重入，
+        // 同协程二次加锁会永久挂起（这就是刚才全渠道刷新卡死的原因）。
+        // 这里直接执行同步体，由 finally 统一释放 busy 与锁。
+        setBusy("models:$channel", "同步模型…")
+        return try {
             val account = preferredAccountId?.let { accountById(it) }?.takeIf {
                 it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
             } ?: pickAccount(channel, "sync")
@@ -619,10 +628,9 @@ class AppRepository private constructor() {
                     channel = channel,
                     error = "未登录账号",
                 )
-                return@withLock Result.failure(IllegalStateException("请先登录 $name"))
+                return Result.failure(IllegalStateException("请先登录 $name"))
             }
             val generation = dataGeneration.get()
-            setBusy("models:$channel", "同步模型…")
             try {
                 val fresh = ensureFreshToken(account) ?: error("登录态已失效，请重新登录")
                 val list = ChannelApi.fetchModels(fresh, _settings.value.fallbackModelsEnabled)
@@ -651,11 +659,14 @@ class AppRepository private constructor() {
                     error = e.message.orEmpty(),
                 )
                 Result.failure(e)
-            } finally {
-                setBusy("models:$channel", null)
             }
+        } finally {
+            setBusy("models:$channel", null)
+            lock.unlock()
         }
     }
+
+    class ModelSyncInProgressException(message: String) : IllegalStateException(message)
 
     private fun quotaUnitOf(text: String): String =
         if (text.contains("token", ignoreCase = true)) "tokens" else "credits"
