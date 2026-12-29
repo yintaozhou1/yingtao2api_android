@@ -664,6 +664,7 @@ class GatewayServer(
     }
 
     private fun applyAccountFailureHealth(account: com.all.yt.data.Account, modelId: String, attempt: ChatResult, emitted: Boolean) {
+        val channel = attempt.channel
         val err = attempt.error
         val lower = err.lowercase()
         when (attempt.statusCode) {

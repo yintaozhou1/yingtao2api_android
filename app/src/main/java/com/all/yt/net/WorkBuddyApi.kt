@@ -323,7 +323,7 @@ object WorkBuddyApi {
             ) { connection ->
                 // 按 socket 字节到达刷新空闲计时：只发心跳不给正文时也能断开并触发切号；
                 // 收到 [DONE] 立即停止，不等上游迟迟关闭 TCP。
-                val watchdog = Http.IdleWatchdog(idleTimeoutMs.coerceAtLeast(10_000L)) {
+                val watchdog = Http.IdleWatchdog(idleTimeoutMs.toLong().coerceAtLeast(10_000L)) {
                     runCatching { connection.disconnect() }
                 }
                 try {
@@ -345,8 +345,9 @@ object WorkBuddyApi {
                 e.responseBody,
                 e.statusCode,
             )
-            if (classified != e.statusCode || e.message.isNullOrBlank() || e.message.startsWith("上游 HTTP")) {
-                throw ApiException(classified, e.responseBody, e.message ?: Http.extractErrorMessage(e.responseBody), e.retryAfterMs)
+            val detailMessage = e.message
+            if (classified != e.statusCode || detailMessage.isNullOrBlank() || detailMessage.startsWith("上游 HTTP")) {
+                throw ApiException(classified, e.responseBody, detailMessage ?: Http.extractErrorMessage(e.responseBody), e.retryAfterMs)
             }
             throw e
         }

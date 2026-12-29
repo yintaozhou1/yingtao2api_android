@@ -475,7 +475,7 @@ object TraeV5 {
                 }
             }
         }
-        val watchdog = Http.IdleWatchdog(idleTimeoutMs.coerceAtLeast(10_000L)) {
+        val watchdog = Http.IdleWatchdog(idleTimeoutMs.toLong().coerceAtLeast(10_000L)) {
             runCatching { connection.disconnect() }
         }
         try {
