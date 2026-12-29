@@ -58,6 +58,7 @@ fun GatewayScreen(
     var tokenChannel by remember { mutableStateOf<Channel?>(null) }
     var tokenValue by remember { mutableStateOf("") }
     var deleteConfirmId by remember { mutableStateOf<String?>(null) }
+    var revealedAccountIds by remember { mutableStateOf(emptySet<String>()) }
 
     val accountsByChannel = remember(accounts) { accounts.groupBy { it.channel } }
 
@@ -168,12 +169,14 @@ fun GatewayScreen(
                         )
                         GlasmioGroupedList(framed = false) {
                             channelAccounts.forEachIndexed { idx, account ->
-                                // 列表行只保留 UID（脱敏）与可用额度，签到与异常详情放进账号详情弹层。
-                                val status = "UID ${maskAccountUid(account.userId)} · 可用额度 ${account.quotaText.ifBlank { "—" }}"
+                                val revealed = account.id in revealedAccountIds
+                                val shownName = if (revealed) account.displayLabel else maskAccountName(account.displayLabel)
+                                val shownUid = maskAccountUid(account.userId)
+                                val status = "UID $shownUid · 可用额度 ${account.quotaText.ifBlank { "—" }}"
                                 // 账号前缀统一用「账号头像」（person.crop.circle 圆形人头像），
                                 // 不再复用渠道图标，避免与卡片标题的网关图标混淆。
                                 GlasmioListRow(
-                                    title = account.displayLabel,
+                                    title = shownName,
                                     subtitle = status,
                                     leading = {
                                         Box(
@@ -196,11 +199,29 @@ fun GatewayScreen(
                                     },
                                     showTopSeparator = idx > 0,
                                     trailing = {
-                                        GlasmioIconButton(
-                                            onClick = { selectedAccountId = account.id },
-                                            size = 32.dp,
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            SfIcon("ellipsis", contentDescription = "账号操作", size = 16.dp, tint = colors.secondaryContent)
+                                            GlasmioIconButton(
+                                                onClick = {
+                                                    revealedAccountIds = if (revealed) revealedAccountIds - account.id else revealedAccountIds + account.id
+                                                },
+                                                size = 32.dp,
+                                            ) {
+                                                SfIcon(
+                                                    systemName = if (revealed) "eye.slash" else "eye",
+                                                    contentDescription = if (revealed) "隐藏账号明文" else "显示账号明文",
+                                                    size = 16.dp,
+                                                    tint = if (revealed) LocalCherryPalette.current.blue else colors.secondaryContent,
+                                                )
+                                            }
+                                            GlasmioIconButton(
+                                                onClick = { selectedAccountId = account.id },
+                                                size = 32.dp,
+                                            ) {
+                                                SfIcon("ellipsis", contentDescription = "账号操作", size = 16.dp, tint = colors.secondaryContent)
+                                            }
                                         }
                                     },
                                 )
@@ -345,6 +366,22 @@ fun GatewayScreen(
                 ),
             ),
         )
+    }
+}
+
+/**
+ * 账号名脱敏（昵称/邮箱/手机号通用）：
+ * 1 位全遮蔽；2–3 位只留首字；4–5 位留首 1 尾 1；6 位及以上留首 2 尾 2，中间统一 ****。
+ * 例如 "张三" -> "张*"，"张三丰" -> "张**"，"cherry" -> "ch****ry"。
+ */
+internal fun maskAccountName(raw: String): String {
+    val value = raw.trim()
+    return when {
+        value.isEmpty() -> "未命名账号"
+        value.length == 1 -> "*"
+        value.length <= 3 -> "${value.take(1)}${"*".repeat(value.length - 1)}"
+        value.length <= 5 -> "${value.take(1)}****${value.takeLast(1)}"
+        else -> "${value.take(2)}****${value.takeLast(2)}"
     }
 }
 
