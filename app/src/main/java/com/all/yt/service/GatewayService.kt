@@ -38,8 +38,10 @@ class GatewayService : Service() {
         super.onCreate()
         overlay = OverlayController(this)
         createChannel()
+        overlay?.updateTheme(repo.settings.value.themeMode)
         serviceScope.launch {
-            repo.settings.map { it.floatingWindowEnabled to it.keyEnabled }.distinctUntilChanged().collect { (floating, _) ->
+            repo.settings.map { Triple(it.floatingWindowEnabled, it.themeMode, it.keyEnabled) }.distinctUntilChanged().collect { (floating, themeMode, _) ->
+                overlay?.updateTheme(themeMode)
                 if (server?.isRunning() == true && repo.gatewayRunning.value) {
                     if (floating) overlay?.show(repo.gatewayPort.value) else overlay?.hide()
                     updateNotification(repo.gatewayPort.value)
@@ -72,6 +74,12 @@ class GatewayService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay?.updateTheme(repo.settings.value.themeMode)
+        overlay?.onConfigurationChanged()
     }
 
     override fun onDestroy() {
