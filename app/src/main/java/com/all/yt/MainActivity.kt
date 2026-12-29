@@ -45,7 +45,9 @@ import io.github.neoruaa.glasmio.scaffold.navigation.GlasmioNavDisplay
 import io.github.neoruaa.glasmio.scaffold.navigation.GlasmioNavHeaderMotion
 import io.github.neoruaa.glasmio.ui.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class TabSpec(
     val key: String,
@@ -266,25 +268,21 @@ private fun CherryRoot() {
     }
 
     fun importToken(channel: Channel, raw: String) {
+        // 网关页粘贴 Token：先本地解析并立即保存，再后台补全资料/额度与模型目录，
+        // 不用等上游资料接口与模型接口返回才提示成功。
         scope.launch {
             repo.setBusy("import:${channel.id}", "导入中…")
             try {
-                val parsedAccount = ChannelApi.accountFromPastedToken(channel, raw)
-                val account = runCatching { ChannelApi.fetchAccountWithQuota(parsedAccount) }.getOrDefault(parsedAccount)
+                val account = withContext(Dispatchers.IO) { ChannelApi.accountFromTokenLocal(channel, raw) }
                 val saved = repo.addOrUpdateAccount(account)
-                val quotaNote = if (account.quotaText.isNotBlank()) " · 可用 ${account.quotaText}" else ""
                 repo.addOperationLog(
                     "/operations/accounts/import",
-                    "Token 导入成功：${channel.displayName} · ${account.displayLabel}$quotaNote",
+                    "Token 导入成功：${channel.displayName} · ${account.displayLabel}",
                     channel = channel.id,
                     accountId = saved.id,
                 )
-                val sync = repo.syncModels(channel.id, source = "Token 导入", preferredAccountId = saved.id)
-                if (sync.isFailure) {
-                    repo.postNotice("${channel.displayName} 账号已导入，但模型同步失败：${sync.exceptionOrNull()?.message}")
-                } else {
-                    repo.postNotice("${channel.displayName} 导入成功，已同步 ${sync.getOrNull() ?: 0} 个模型$quotaNote")
-                }
+                repo.enrichAccountAndSyncModels(saved.id, channel.id, source = "Token 导入")
+                repo.postNotice("${channel.displayName} 导入成功，模型正在后台同步")
             } catch (e: Throwable) {
                 repo.addOperationLog(
                     "/operations/accounts/import",

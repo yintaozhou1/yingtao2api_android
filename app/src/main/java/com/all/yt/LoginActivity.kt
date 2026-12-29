@@ -107,46 +107,37 @@ private fun LoginScreen(channel: Channel) {
         }.isSuccess
     }
 
+    /**
+     * 登录通行流程：拿到 access_token / refresh_token 等登录凭据后立即保存并返回主页，
+     * 账号资料/额度补全与模型目录同步放到后台并发执行，不再卡在「正在同步账号与模型…」。
+     */
     suspend fun finishLogin(account: Account, message: String) {
         finalizing = true
-        status = "正在同步账号与模型…"
+        status = "正在保存登录信息…"
         try {
-            val info = try {
-                withContext(Dispatchers.IO) { ChannelApi.fetchAccountWithQuota(account) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                account
-            }
-            val saved = repo.addOrUpdateAccount(info)
-            val quotaNote = if (info.quotaText.isNotBlank()) "可用 ${info.quotaText}" else "额度暂未获取"
-            val sync = withContext(Dispatchers.IO) {
-                repo.syncModels(channel.id, source = "登录后", preferredAccountId = saved.id)
-            }
+            val saved = withContext(Dispatchers.IO) { repo.addOrUpdateAccount(account) }
             repo.addOperationLog(
                 "/operations/accounts/login",
-                "登录成功：${channel.displayName} · ${info.displayLabel} · $quotaNote",
+                "登录成功：${channel.displayName} · ${account.displayLabel}",
                 channel = channel.id,
                 accountId = saved.id,
             )
-            if (sync.isFailure) {
-                repo.postNotice("$message，模型同步失败：${sync.exceptionOrNull()?.message}")
-            } else {
-                repo.postNotice("$message，已同步 ${sync.getOrNull() ?: 0} 个模型，$quotaNote")
-            }
+            // 后台补全资料、额度并同步模型目录（若已有同渠道同步在进行则自动复用/跳过）。
+            repo.enrichAccountAndSyncModels(saved.id, channel.id, source = "登录后")
+            repo.postNotice("$message，账号已保存，模型正在后台同步")
             (context as? ComponentActivity)?.finish()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             repo.addOperationLog(
                 "/operations/accounts/login",
-                "登录失败：${channel.displayName}",
+                "登录保存失败：${channel.displayName}",
                 ok = false,
                 channel = channel.id,
                 error = e.message.orEmpty(),
             )
-            repo.postNotice("$message，但同步失败：${e.message}")
-            (context as? ComponentActivity)?.finish()
+            status = "登录信息保存失败：${e.message}"
+            repo.postNotice("$message，但保存失败：${e.message}")
         } finally {
             finalizing = false
         }
@@ -159,10 +150,11 @@ private fun LoginScreen(channel: Channel) {
         browserSuspended = true
         attempt++
         authUrl = ""
-        status = "正在导入 Token…"
+        status = "正在解析并保存 Token…"
         scope.launch {
             try {
-                val account = withContext(Dispatchers.IO) { ChannelApi.accountFromPastedToken(channel, raw) }
+                // 只用本地解析出的 Token 构建设备/会话字段后立即保存；资料查询放到后台。
+                val account = withContext(Dispatchers.IO) { ChannelApi.accountFromTokenLocal(channel, raw) }
                 tokenDialog = false
                 tokenInput = ""
                 clipboardRaw = ""

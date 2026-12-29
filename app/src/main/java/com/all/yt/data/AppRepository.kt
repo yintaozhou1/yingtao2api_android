@@ -600,6 +600,45 @@ class AppRepository private constructor() {
         }
     }
 
+    /**
+     * 登录/导入成功并先落盘账号后调用：在后台并发执行「补全账号资料与额度」和「同步模型目录」，
+     * 不阻塞登录页返回。调用方界面关闭/协程取消后任务仍在仓库的 IO scope 中继续完成。
+     */
+    fun enrichAccountAndSyncModels(accountId: String, channel: String, source: String) {
+        val generation = dataGeneration.get()
+        scope.launch {
+            val initial = accountById(accountId) ?: return@launch
+            // 并行补全昵称/UID/邮箱与额度（互不依赖），先回写落盘，再触发模型同步。
+            val infoDeferred = asyncSafe { ChannelApi.fetchAccountWithQuota(initial) }
+            val info = infoDeferred ?: initial
+            if (accountById(accountId) != null && dataGeneration.get() == generation) {
+                val merged = addOrUpdateAccount(
+                    info.copy(
+                        id = accountId,
+                        accessToken = info.accessToken.ifBlank { initial.accessToken },
+                        refreshToken = info.refreshToken.ifBlank { initial.refreshToken },
+                    ),
+                )
+                val result = syncModels(channel, source = source, preferredAccountId = merged.id)
+                result.onFailure { e ->
+                    if (e !is ModelSyncInProgressException) {
+                        postNotice("${Channel.fromId(channel)?.displayName ?: channel} 账号已保存，模型同步稍后重试：${e.message.orEmpty()}")
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun <T> asyncSafe(block: suspend () -> T): T? = withContext(Dispatchers.IO) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     suspend fun syncModels(
         channel: String,
         source: String = "manual",

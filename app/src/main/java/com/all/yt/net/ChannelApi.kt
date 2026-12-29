@@ -123,6 +123,16 @@ object ChannelApi {
      * 自动识别出 access_token 与 refresh_token 并构建账号。
      */
     suspend fun accountFromPastedToken(channel: Channel, rawInput: String): Account {
+        val account = accountFromTokenLocal(channel, rawInput)
+        return try {
+            kotlinx.coroutines.withTimeout(10_000L) { fetchAccountInfo(account) }
+        } catch (_: Throwable) {
+            account
+        }
+    }
+
+    /** 纯本地解析 Token 并构建账号（零网络请求，毫秒级），供先保存登录态后后台补资料使用。 */
+    fun accountFromTokenLocal(channel: Channel, rawInput: String): Account {
         val parsed = com.all.yt.data.TokenImport.parse(rawInput)
             ?: error("未识别到 Token：请粘贴 access_token / refresh_token 的 JSON、两个 JWT 或单个 JWT")
         if (parsed.accessToken.isBlank()) {
@@ -178,6 +188,6 @@ object ChannelApi {
                 officeIdentity = parsed.officeIdentity,
             )
         }
-        return fetchAccountInfo(account)
+        return account
     }
 }
