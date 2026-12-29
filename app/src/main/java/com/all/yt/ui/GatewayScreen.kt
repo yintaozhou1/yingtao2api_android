@@ -168,15 +168,8 @@ fun GatewayScreen(
                         )
                         GlasmioGroupedList(framed = false) {
                             channelAccounts.forEachIndexed { idx, account ->
-                                val status = buildString {
-                                    append("额度 ").append(account.quotaText.ifBlank { "—" })
-                                    // 列表页 UID 脱敏显示，点开账号详情弹层才展示完整明文。
-                                    append(" · UID ").append(maskAccountUid(account.userId))
-                                    val checkinLine = account.checkinDetail.ifBlank { account.checkinStatus }
-                                    append(" · 签到 ").append(checkinLine.ifBlank { "未查询" })
-                                    if (account.disabled) append(" · 已禁用")
-                                    if (account.needsRelogin) append(" · 需重新登录")
-                                }
+                                // 列表行只保留 UID（脱敏）与可用额度，签到与异常详情放进账号详情弹层。
+                                val status = "UID ${maskAccountUid(account.userId)} · 可用额度 ${account.quotaText.ifBlank { "—" }}"
                                 // 账号前缀统一用「账号头像」（person.crop.circle 圆形人头像），
                                 // 不再复用渠道图标，避免与卡片标题的网关图标混淆。
                                 GlasmioListRow(
