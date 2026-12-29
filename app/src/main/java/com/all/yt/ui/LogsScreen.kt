@@ -216,10 +216,11 @@ private fun LogEntryCard(log: GatewayLog, account: Account?) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             if (isCallKind) {
                 // 标题：调用的网关（渠道）+ 使用的账号 ID + 响应状态。
-                // 账号 ID 优先取上游 UID，取不到回退到日志记录的 accountId。
+                // 账号 ID 与网关列表一致脱敏显示，取不到回退到本地短码。
                 val gatewayName = gatewayTitle(log)
-                val accountIdText = account?.userId?.takeIf { it.isNotBlank() }
-                    ?: log.accountId.ifBlank { "—" }
+                val accountIdText = account?.userId?.takeIf { it.isNotBlank() }?.let(::maskAccountUid)
+                    ?: log.accountId.takeIf { it.isNotBlank() }?.let { it.take(8) + "…" }
+                    ?: "—"
                 Text(
                     text = "$gatewayName · 账号 $accountIdText · $statusText",
                     style = IosTypography.subheadline,

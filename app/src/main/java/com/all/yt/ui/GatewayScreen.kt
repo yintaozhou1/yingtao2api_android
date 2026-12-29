@@ -170,7 +170,8 @@ fun GatewayScreen(
                             channelAccounts.forEachIndexed { idx, account ->
                                 val status = buildString {
                                     append("额度 ").append(account.quotaText.ifBlank { "—" })
-                                    append(" · UID ").append(account.userId.ifBlank { "—" })
+                                    // 列表页 UID 脱敏显示，点开账号详情弹层才展示完整明文。
+                                    append(" · UID ").append(maskAccountUid(account.userId))
                                     val checkinLine = account.checkinDetail.ifBlank { account.checkinStatus }
                                     append(" · 签到 ").append(checkinLine.ifBlank { "未查询" })
                                     if (account.disabled) append(" · 已禁用")
@@ -354,6 +355,20 @@ fun GatewayScreen(
     }
 }
 
+/**
+ * 账号 UID 脱敏：
+ * 长度 <= 4 时全遮蔽（首字符保留 1 位便于区分长度）；其余只保留首 2 位与末 2 位，中间用 **** 代替。
+ * 例如 "1234567890" -> "12****90"，"u_987654321" -> "u_****21"。
+ */
+internal fun maskAccountUid(raw: String): String {
+    val value = raw.trim()
+    return when {
+        value.isEmpty() -> "—"
+        value.length <= 4 -> "${value.take(1)}***"
+        else -> "${value.take(2)}****${value.takeLast(2)}"
+    }
+}
+
 @Composable
 private fun AccountDetailSheet(
     account: Account,
@@ -375,7 +390,11 @@ private fun AccountDetailSheet(
     ) {
         GlasmioGroupedList {
             GlasmioListRow(title = "渠道", detail = channel?.displayName ?: account.channel, systemName = "square.stack", showTopSeparator = false)
-            GlasmioListRow(title = "UID", detail = account.userId.ifBlank { "—" }, systemName = "number")
+            GlasmioListRow(title = "UID", detail = account.userId.ifBlank { "—" }, systemName = "number", trailing = {
+                if (account.userId.isNotBlank()) {
+                    CopyButton(onClick = { onCopy("UID", account.userId, true) }, description = "复制 UID")
+                }
+            })
             if (account.nickname.isNotBlank()) GlasmioListRow(title = "用户名", detail = account.nickname, systemName = "person.fill")
             if (account.email.isNotBlank()) GlasmioListRow(title = "邮箱", detail = account.email, systemName = "envelope")
             if (account.phone.isNotBlank()) GlasmioListRow(title = "手机号", detail = account.phone, systemName = "phone")
