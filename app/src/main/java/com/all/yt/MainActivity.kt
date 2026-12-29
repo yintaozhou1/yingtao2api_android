@@ -8,33 +8,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContentTransitionScope
-import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.navigation3.runtime.NavEntry
-import androidx.navigation3.ui.NavDisplayTransitionEffects
 import com.all.yt.data.Account
 import com.all.yt.data.AppRepository
 import com.all.yt.data.Channel
@@ -49,9 +33,6 @@ import io.github.neoruaa.glasmio.glass.GlasmioBackdropHost
 import io.github.neoruaa.glasmio.glass.render.backdrops.rememberLayerBackdrop
 import io.github.neoruaa.glasmio.icons.SfSymbol
 import io.github.neoruaa.glasmio.scaffold.*
-import io.github.neoruaa.glasmio.scaffold.navigation.GlasmioNavDisplay
-import io.github.neoruaa.glasmio.scaffold.navigation.GlasmioNavHeaderMotion
-import io.github.neoruaa.glasmio.scaffold.navigation.IosNavigationTransitionEffects
 import io.github.neoruaa.glasmio.ui.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -81,21 +62,6 @@ private val navigationItems = tabs.map { GlasmioTabItem(it.key, it.label, it.sym
  */
 private const val TAB_TRANSITION_MILLIS = 220
 
-private fun AnimatedContentTransitionScope<*>.tabTransition(): ContentTransform {
-    val spec = tween<Float>(TAB_TRANSITION_MILLIS, easing = FastOutSlowInEasing)
-    return fadeIn(spec) togetherWith fadeOut(spec)
-}
-
-/** 左右滑动切页的过渡：新页从滑动方向一侧滑入并淡入，旧页向反方向轻移淡出。 */
-private fun AnimatedContentTransitionScope<*>.swipeTabTransition(forward: Boolean): ContentTransform {
-    val slideSpec = tween<IntOffset>(260, easing = FastOutSlowInEasing)
-    val direction = if (forward) 1 else -1
-    return (slideInHorizontally(slideSpec) { width -> (width * 0.35f).toInt() * direction } + fadeIn(tween(180))) togetherWith
-        (slideOutHorizontally(slideSpec) { width -> -(width * 0.22f).toInt() * direction } + fadeOut(tween(200)))
-}
-
-
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -119,30 +85,124 @@ private fun CherryRoot() {
     val scope = rememberCoroutineScope()
 
     var selected by rememberSaveable { mutableStateOf("home") }
-    var tabSwitchBySwipe by remember { mutableStateOf(false) }
-    var swipeForward by remember { mutableStateOf(true) }
-    val stack = remember(selected) { listOf(selected) }
+    val initialPage = remember { tabs.indexOfFirst { it.key == selected }.coerceAtLeast(0) }
+    val pagerState = androidx.compose.foundation.pager.rememberPagerState(
+        initialPage = initialPage,
+        pageCount = { tabs.size },
+    )
     val rootView = androidx.compose.ui.platform.LocalView.current
     val tabRects = remember { mutableStateMapOf<String, androidx.compose.ui.geometry.Rect>() }
     var lensController by remember { mutableStateOf<BottomLensController?>(null) }
-    var lensSwitchGeneration by remember { mutableIntStateOf(0) }
-    // 首次布局后解析一次原版底栏内部的 selectionMotion 引用（纯对象引用，不注入触摸）。
+    var lensDragging by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         repeat(20) {
-            kotlinx.coroutines.delay(120)
+            kotlinx.coroutines.delay(100)
             if (lensController == null) {
                 lensController = findBottomLensController(rootView)
-            } else {
-                return@LaunchedEffect
-            }
+            } else return@LaunchedEffect
         }
     }
     val scrollByTab = remember { mutableStateMapOf<String, LazyListState>() }
     val activeScroll = scrollByTab[selected]
     val navScroll = rememberGlasmioNavigationScrollState(scrollState = activeScroll, enabled = activeScroll != null)
     val backdrop = rememberLayerBackdrop()
+    // 顶栏标题注册需要 from/to 两个端点 key：始终发布 Pager 当前露出页与稳定页，
+    // 使并排露出时两页各自的 GlasmioPageTitle 都能取到各自的标题 spec（各自随本页平移，不重叠）。
+    val pagerHeaderFrame = remember {
+        androidx.compose.runtime.mutableStateOf(
+            io.github.neoruaa.glasmio.scaffold.GlasmioNavigationFrame(0L, selected, selected)
+        )
+    }
+    LaunchedEffect(pagerState) {
+        androidx.compose.runtime.snapshotFlow {
+            val pos = pagerState.currentPage + pagerState.currentPageOffsetFraction
+            val a = kotlin.math.floor(pos).toInt().coerceIn(0, tabs.lastIndex)
+            val b = kotlin.math.ceil(pos).toInt().coerceIn(0, tabs.lastIndex)
+            Triple(a, b, !pagerState.isScrollInProgress to pagerState.settledPage)
+        }.collect { (a, b, stopPair) ->
+            val (isStopped, settledIdx) = stopPair
+            val prev = pagerHeaderFrame.value
+            // 只要相邻页露出任意像素就注册其标题 spec，并排平移时两页各自标题都能随本页显示，不串位。
+            if (prev.fromEntryKey != tabs[a].key || prev.toEntryKey != tabs[b].key || prev.phase != io.github.neoruaa.glasmio.scaffold.GlasmioNavigationPhase.Idle) {
+                pagerHeaderFrame.value = io.github.neoruaa.glasmio.scaffold.GlasmioNavigationFrame(
+                    transitionId = prev.transitionId + 1,
+                    fromEntryKey = tabs[a].key,
+                    toEntryKey = tabs[b].key,
+                    operation = GlasmioNavigationOperation.Tab,
+                    phase = io.github.neoruaa.glasmio.scaffold.GlasmioNavigationPhase.Idle,
+                )
+            }
+            val settledKey = tabs[settledIdx.coerceIn(0, tabs.lastIndex)].key
+            // 页面吸附停稳后再提交底部导航栏选中态与文字颜色，避免「手指未松、字先变色」。
+            if (isStopped && selected != settledKey) {
+                selected = settledKey
+            }
+        }
+    }
     val motion = remember {
-        GlasmioNavHeaderMotion(selected) { _, _, _ -> GlasmioNavigationOperation.Tab }
+        object : io.github.neoruaa.glasmio.scaffold.GlasmioHeaderMotion {
+            override val frame: androidx.compose.runtime.State<io.github.neoruaa.glasmio.scaffold.GlasmioNavigationFrame>
+                get() = pagerHeaderFrame
+        }
+    }
+    // 底栏原生选中透镜与 Pager 连续位置同步：
+    // - 手指拖动 / 吸附动画过程中（offset != 0）：抬起透镜并按 Pager 小数位置实时滑向目标槽位（不改 selected，文字颜色不提前变）；
+    // - 吸附停稳后：透镜正好落在目标槽位中心，同步 selected 并 release() 回落成默认扁胶囊。
+    LaunchedEffect(pagerState, lensController) {
+        val ctrl = lensController
+        // 固定槽位锚点中心：index -> 该页签透镜的精确静止中心（仅在非跟手静止时校准，跟手时绝不重写）
+        val anchorCenters = mutableMapOf<Int, Float>()
+        var lastStepPx: Float? = null
+        androidx.compose.runtime.snapshotFlow {
+            Triple(
+                pagerState.currentPage,
+                pagerState.currentPageOffsetFraction,
+                pagerState.isScrollInProgress,
+            )
+        }.collect { (curPage, fraction, inProgress) ->
+            if (ctrl == null) {
+                if (!inProgress) {
+                    val settledKey = tabs[pagerState.settledPage.coerceIn(0, tabs.lastIndex)].key
+                    if (selected != settledKey) selected = settledKey
+                }
+                return@collect
+            }
+            val settledIdx0 = pagerState.settledPage.coerceIn(0, tabs.lastIndex)
+            // 非跟手时透镜处在静止选中位置，记录该整数页索引的精确中心作为固定基准。
+            if (!lensDragging) {
+                anchorCenters[settledIdx0] = runCatching { ctrl.getCenterPx() }.getOrDefault(0f)
+            }
+            val b0 = tabRects[tabs[0].key]
+            val bLast = tabRects[tabs[tabs.lastIndex].key]
+            if (b0 != null && bLast != null && bLast.left > b0.left) {
+                lastStepPx = (bLast.left - b0.left) / (tabs.size - 1)
+            }
+            val widthPx = runCatching { ctrl.getWidthPx() }.getOrDefault(70f).coerceAtLeast(1f)
+            val stepPx = lastStepPx ?: (widthPx + 12f)
+
+            // Pager 连续位置是绝对索引坐标（0..4），不是增量。
+            // 映射到距离该位置最近的已校准锚点，lensTargetCenter 为绝对屏幕坐标（幂等：同输入永远算同值，不叠加）。
+            val clampedPos = (curPage + fraction).coerceIn(0f, tabs.lastIndex.toFloat())
+            val anchorIdx = anchorCenters.keys.minByOrNull { kotlin.math.abs(clampedPos - it) } ?: settledIdx0
+            val baseCenter = anchorCenters[anchorIdx] ?: runCatching { ctrl.getCenterPx() }.getOrDefault(0f)
+            val lensTargetCenter = baseCenter + (clampedPos - anchorIdx) * stepPx
+
+            val isAtRest = !inProgress && kotlin.math.abs(clampedPos - kotlin.math.round(clampedPos)) < 0.002f
+            if (!isAtRest) {
+                if (!lensDragging) {
+                    runCatching { ctrl.press() }
+                    lensDragging = true
+                }
+                runCatching { ctrl.moveTo(lensTargetCenter, widthPx, true) }
+            } else {
+                if (lensDragging) {
+                    lensDragging = false
+                    runCatching { ctrl.release() }
+                }
+                val settledKey = tabs[settledIdx0].key
+                if (selected != settledKey) selected = settledKey
+            }
+        }
     }
     val bottomSafeInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom))
     // 底栏玻璃与系统手势条之间固定留出 10dp 物理间距：库里的 glasmioNavigationBarBottomMargin
@@ -560,8 +620,10 @@ private fun CherryRoot() {
                     selectedKey = selected,
                     onItemBoundsChanged = { tabKey, rect -> tabRects[tabKey] = rect },
                     onSelected = { key ->
-                        tabSwitchBySwipe = false
-                        selected = key
+                        val targetIdx = tabs.indexOfFirst { it.key == key }
+                        if (targetIdx >= 0 && targetIdx != pagerState.currentPage) {
+                            scope.launch { pagerState.animateScrollToPage(targetIdx) }
+                        }
                     },
                     onReselect = { key ->
                         scrollByTab[key]?.let { state -> scope.launch { state.animateScrollToItem(0) } }
@@ -580,131 +642,21 @@ private fun CherryRoot() {
         },
     ) { padding ->
         val currentPadding = rememberUpdatedState(padding)
-        val currentSelected by rememberUpdatedState(selected)
-        val currentTabsLabel = rememberUpdatedState(tabs)
-        val tabSwipeModifier = Modifier.pointerInput(Unit) {
-            val touchSlopPx = viewConfiguration.touchSlop.toFloat()
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                var lastX = down.position.x
-                var lastY = down.position.y
-                var totalX = 0f
-                var totalY = 0f
-                var claimed = false
-                var cancelled = false
-                var lensPressed = false
-                lensSwitchGeneration++
-                val generationAtRelease = lensSwitchGeneration
-                val startIndex = tabs.indexOfFirst { it.key == currentSelected }.coerceAtLeast(0)
-                val originCenterPx = runCatching { lensController?.getCenterPx() ?: 0f }.getOrDefault(0f)
-                val widthPx = runCatching { lensController?.getWidthPx() ?: 70f }.getOrDefault(70f)
-                val b0 = tabRects[currentSelected]
-                val b1 = if (startIndex < tabs.lastIndex) tabRects[tabs[startIndex + 1].key] else null
-                val bPrev = if (startIndex > 0) tabRects[tabs[startIndex - 1].key] else null
-                val stepPx = when {
-                    b0 != null && b1 != null -> (b1.left - b0.left).coerceAtLeast(1f)
-                    b0 != null && bPrev != null -> (b0.left - bPrev.left).coerceAtLeast(1f)
-                    b0 != null -> b0.width.coerceAtLeast(1f)
-                    else -> size.width * 0.2f
-                }
+        androidx.compose.foundation.pager.HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+            beyondViewportPageCount = 1,
+            pageSpacing = 0.dp,
+            overscrollEffect = null,
+            key = { index -> tabs[index].key },
+        ) { page ->
+            val pageKey = tabs[page].key
+            // 每个页独占自身列表状态与 KeyedComposition：Pager 并排移动两页时，页面与大标题、小标题各自整体平移。
+            androidx.compose.runtime.key(pageKey) {
 
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    val change = event.changes.firstOrNull { it.id == down.id }
-                    if (change == null) { cancelled = true; break }
-                    if (!change.pressed) break
-                    if (event.changes.count { it.pressed } > 1) { cancelled = true; change.consume(); break }
-
-                    // 手动做差，完全不依赖 isConsumed / positionChange 语义
-                    val dx = change.position.x - lastX
-                    val dy = change.position.y - lastY
-                    lastX = change.position.x
-                    lastY = change.position.y
-                    totalX += dx
-                    totalY += dy
-
-                    if (!claimed) {
-                        // 明确横向过 slop 即认领（不把纵向漂移当死刑）
-                        if (abs(totalX) > touchSlopPx * 1.5f && abs(totalX) > abs(totalY)) {
-                            claimed = true
-                            change.consume()
-                            runCatching {
-                                if (lensController != null) {
-                                    lensController?.press()
-                                    lensPressed = true
-                                }
-                            }
-                        } else if (abs(totalY) > touchSlopPx * 2.5f && abs(totalY) > abs(totalX) * 1.8f) {
-                            // 非常明确的纵向滚动才交还给列表
-                            break
-                        }
-                    } else {
-                        change.consume()
-                        if (lensPressed) {
-                            // 透镜往「目标页签所在方向」移动：左滑翻下一页（右侧页签），透镜向右移；右滑上一页，透镜向左移。
-                            // 与松手时 targetCenter = originCenterPx + (targetIdx - startIndex) * stepPx 方向完全一致。
-                            val followX = (-totalX).coerceIn(-stepPx, stepPx)
-                            runCatching { lensController?.moveTo(originCenterPx + followX, widthPx, true) }
-                        }
-                    }
-                }
-
-                if (claimed && !cancelled) {
-                    val targetOffset = if (totalX < 0f) 1 else -1
-                    val targetIdx = (startIndex + targetOffset).coerceIn(0, tabs.lastIndex)
-                    val targetCenter = originCenterPx + (targetIdx - startIndex) * stepPx
-                    val ctrl = lensController
-
-                    if (lensPressed && ctrl != null) {
-                        // 松手时：先让透镜用原生弹簧滑到目标页签中心，等透镜基本到位后再切换文字颜色/选中态并 release 回落。
-                        // 这样视觉顺序与「长按拖到位」一致：框先到位，字再变色；不会字先变色、框后追。
-                        runCatching { ctrl.moveTo(targetCenter, widthPx, true) }
-                        val expectedKey = tabs[targetIdx].key
-                        scope.launch {
-                            awaitLensCentered(ctrl, targetCenter, 220)
-                            if (lensSwitchGeneration == generationAtRelease) {
-                                if (targetIdx != startIndex) {
-                                    tabSwitchBySwipe = true
-                                    swipeForward = targetIdx > startIndex
-                                    selected = expectedKey
-                                }
-                                runCatching { ctrl.release() }
-                            }
-                        }
-                    } else if (targetIdx != startIndex) {
-                        tabSwitchBySwipe = true
-                        swipeForward = targetIdx > startIndex
-                        selected = tabs[targetIdx].key
-                    }
-                } else if (lensPressed) {
-                    val ctrl = lensController
-                    runCatching {
-                        ctrl?.moveTo(originCenterPx, widthPx, true)
-                        ctrl?.release()
-                    }
-                }
-            }
-        }
-        Box(Modifier.fillMaxSize().then(tabSwipeModifier)) {
-            GlasmioNavDisplay(
-                backStack = stack,
-                motion = motion,
-                modifier = Modifier.fillMaxSize(),
-                onBack = {},
-                transitionSpec = { if (tabSwitchBySwipe) swipeTabTransition(swipeForward) else tabTransition() },
-                popTransitionSpec = { if (tabSwitchBySwipe) swipeTabTransition(swipeForward) else tabTransition() },
-                predictivePopTransitionSpec = { tabTransition() },
-                swipeBackEnabled = false,
-                transitionEffects = NavDisplayTransitionEffects(
-                    enableCornerClip = IosNavigationTransitionEffects.enableCornerClip,
-                    dimAmount = IosNavigationTransitionEffects.dimAmount,
-                    blockInputDuringTransition = false,
-                ),
-            ) { key ->
-                NavEntry(key = key, contentKey = key) {
                     // NavEntry 会缓存内容闭包；在页面内读取最新布局参数，只订阅本页使用的状态。
-                    val onScrollState: (LazyListState) -> Unit = remember(key) { { state -> scrollByTab[key] = state } }
-                    when (key) {
+                    val onScrollState: (LazyListState) -> Unit = remember(pageKey) { { state -> scrollByTab[pageKey] = state } }
+                    when (pageKey) {
                         "home" -> {
                             val settings by repo.settings.collectAsState()
                             val stats by repo.stats.collectAsState()
@@ -715,11 +667,11 @@ private fun CherryRoot() {
                             val accounts by repo.accounts.collectAsState()
                             val models by repo.models.collectAsState()
                             HomeScreen(
-                                entryKey = key,
+                                entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
-                                navScrollConnection = navScroll.nestedScrollConnection,
+                                navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 settings = settings,
                                 stats = stats,
                                 running = running,
@@ -741,11 +693,11 @@ private fun CherryRoot() {
                             val busy by repo.busy.collectAsState()
                             val channelStatus by repo.channelActionStatus.collectAsState()
                             GatewayScreen(
-                                entryKey = key,
+                                entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
-                                navScrollConnection = navScroll.nestedScrollConnection,
+                                navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 accounts = accounts,
                                 busy = busy,
                                 channelStatus = channelStatus,
@@ -775,11 +727,11 @@ private fun CherryRoot() {
                             val models by repo.models.collectAsState()
                             val busy by repo.busy.collectAsState()
                             ModelsScreen(
-                                entryKey = key,
+                                entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
-                                navScrollConnection = navScroll.nestedScrollConnection,
+                                navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 accounts = accounts,
                                 models = models,
                                 syncingChannels = busy.keys
@@ -817,11 +769,11 @@ private fun CherryRoot() {
                             val logs by repo.logs.collectAsState()
                             val accounts by repo.accounts.collectAsState()
                             LogsScreen(
-                                entryKey = key,
+                                entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
-                                navScrollConnection = navScroll.nestedScrollConnection,
+                                navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 logs = logs,
                                 accounts = accounts,
                                 loggingEnabled = settings.loggingEnabled,
@@ -837,20 +789,21 @@ private fun CherryRoot() {
                         "settings" -> {
                             val settings by repo.settings.collectAsState()
                             SettingsScreen(
-                                entryKey = key,
+                                entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
-                                navScrollConnection = navScroll.nestedScrollConnection,
+                                navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 settings = settings,
                                 onUpdate = { transform -> repo.updateSettings(transform) },
                                 onClearLogs = { repo.clearLogs() },
                             )
                         }
                     }
-                }
+
             }
         }
+
     }
 
     RepositoryNotice(repo)
@@ -871,67 +824,70 @@ private fun RepositoryNotice(repo: AppRepository) {
     }
 }
 
-/** 对原版 GlasmioNavigationBar 内部 selectionMotion 的最小反射封装（仅调用其原生公开 JVM 方法）。 */
+/** 封装原版 GlasmioNavigationBar 内部 selectionMotion 的原生方法（仅调用公开 JVM 方法驱动透镜，不注入触摸）。 */
 private class BottomLensController(private val target: Any) {
     private val pressM = target.javaClass.getMethod("press")
     private val releaseM = target.javaClass.getMethod("release")
-    private val moveToM = target.javaClass.getMethod("moveTo", Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+    private val moveToM = target.javaClass.getMethod(
+        "moveTo",
+        Float::class.javaPrimitiveType,
+        Float::class.javaPrimitiveType,
+        Boolean::class.javaPrimitiveType,
+    )
     private val centerGetter = target.javaClass.getMethod("getCenterPx")
     private val widthGetter = target.javaClass.getMethod("getWidthPx")
+    private val targetCenterField = runCatching {
+        target.javaClass.getDeclaredField("targetCenter").apply { isAccessible = true }
+    }.getOrNull()
 
-    fun press() { pressM.invoke(target) }
-    fun release() { releaseM.invoke(target) }
-    fun moveTo(centerPx: Float, widthPx: Float, tracking: Boolean) { moveToM.invoke(target, centerPx, widthPx, tracking) }
-    fun getCenterPx(): Float = (centerGetter.invoke(target) as? Float) ?: 0f
-    fun getWidthPx(): Float = (widthGetter.invoke(target) as? Float) ?: 60f
+    fun press() { runCatching { pressM.invoke(target) } }
+    fun release() { runCatching { releaseM.invoke(target) } }
+    fun moveTo(centerPx: Float, widthPx: Float, tracking: Boolean) {
+        runCatching { moveToM.invoke(target, centerPx, widthPx, tracking) }
+    }
+    fun getCenterPx(): Float = runCatching { (centerGetter.invoke(target) as Float) }.getOrDefault(0f)
+    fun getWidthPx(): Float = runCatching { (widthGetter.invoke(target) as Float) }.getOrDefault(60f)
+    fun getTargetCenterPx(): Float = runCatching {
+        (targetCenterField?.getFloat(target) as Float?) ?: getCenterPx()
+    }.getOrDefault(getCenterPx())
 }
 
-/**
- * 从 Compose 运行时的 Modifier.Node 链中查找底栏 `pointerInput(this, ...)` 修饰符注册的
- * NavigationTabMotion 实例（即 selectionMotion 本身），不修改 Glasmio 源码、不注入 MotionEvent。
- */
 private fun findBottomLensController(rootView: android.view.View): BottomLensController? {
     val rootLayoutNode = runCatching {
         rootView.javaClass.getMethod("getRoot").invoke(rootView)
     }.getOrNull() ?: return null
-
-    val layoutQueue = ArrayDeque<Any>()
-    layoutQueue.add(rootLayoutNode)
+    val queue = ArrayDeque<Any>()
+    queue.add(rootLayoutNode)
     val visitedLayout = HashSet<Any>()
-    while (layoutQueue.isNotEmpty()) {
-        val ln = layoutQueue.removeFirst()
+    while (queue.isNotEmpty()) {
+        val ln = queue.removeFirst()
         if (!visitedLayout.add(ln)) continue
-        // 通过 NodeChain.tailToHead 公开方法迭代该 LayoutNode 的完整 Modifier.Node 链
         runCatching {
             val chain = ln.javaClass.getMethod("getNodes\$ui").invoke(ln)
             val head = chain.javaClass.getMethod("getHead\$ui").invoke(chain) as? androidx.compose.ui.Modifier.Node
-            val visitedNodes = HashSet<androidx.compose.ui.Modifier.Node>()
             val nodeQueue = ArrayDeque<androidx.compose.ui.Modifier.Node>()
+            val visitedNodes = HashSet<androidx.compose.ui.Modifier.Node>()
             if (head != null) nodeQueue.add(head)
             while (nodeQueue.isNotEmpty()) {
                 val node = nodeQueue.removeFirst()
                 if (!visitedNodes.add(node)) continue
                 if (node.javaClass.name.contains("SuspendingPointerInput")) {
-                    // gestureModifier 用 pointerInput(vararg keys) 构造：selectionMotion 在 keys[0]（不在 key1）。
                     val keysField = runCatching { node.javaClass.getDeclaredField("keys").apply { isAccessible = true } }.getOrNull()
                     val keysArr = runCatching { keysField?.get(node) as? Array<*> }.getOrNull()
-                    val key1Field = runCatching { node.javaClass.getDeclaredField("key1").apply { isAccessible = true } }.getOrNull()
-                    val key1Val = runCatching { key1Field?.get(node) }.getOrNull()
-                    val candidates = listOfNotNull(keysArr?.firstOrNull(), key1Val)
-                    for (candidate in candidates) {
-                        if (candidate.javaClass.name == "io.github.neoruaa.glasmio.ui.NavigationTabMotion") {
+                    val key1 = runCatching {
+                        node.javaClass.getDeclaredField("key1").apply { isAccessible = true }.get(node)
+                    }.getOrNull()
+                    for (cand in listOfNotNull(keysArr?.firstOrNull(), key1)) {
+                        if (cand.javaClass.name == "io.github.neoruaa.glasmio.ui.NavigationTabMotion") {
                             val isTop = runCatching {
-                                val f = candidate.javaClass.getDeclaredField("isTopBar").apply { isAccessible = true }
-                                f.getBoolean(candidate)
+                                cand.javaClass.getDeclaredField("isTopBar").apply { isAccessible = true }.getBoolean(cand)
                             }.getOrDefault(false)
-                            if (!isTop) {
-                                val rootH = runCatching { (rootView as android.view.View).height.toFloat() }.getOrDefault(2000f)
-                                if (isBottomNode(node, rootH)) return BottomLensController(candidate)
+                            if (!isTop && isBottomBarNode(node, rootView.height.toFloat())) {
+                                return BottomLensController(cand)
                             }
                         }
                     }
                 }
-                // Modifier.Node.getChild$ui() / delegate 指针
                 runCatching {
                     val next = node.javaClass.getMethod("getChild\$ui").invoke(node) as? androidx.compose.ui.Modifier.Node
                     if (next != null && next !== node && next !in visitedNodes) nodeQueue.add(next)
@@ -943,38 +899,20 @@ private fun findBottomLensController(rootView: android.view.View): BottomLensCon
                 }
             }
         }
-
-        // 收集子 LayoutNode（zSortedChildren 包含完整子节点列表）
-        runCatching {
-            val list = ln.javaClass.getMethod("getZSortedChildren").invoke(ln) as? List<*>
-            list?.forEach { child -> if (child != null) layoutQueue.add(child) }
-        }
         runCatching {
             val list = ln.javaClass.getMethod("getChildren\$ui").invoke(ln) as? List<*>
-            list?.forEach { child -> if (child != null) layoutQueue.add(child) }
+            list?.forEach { child -> if (child != null) queue.add(child) }
         }
     }
     return null
 }
 
-private fun isBottomNode(node: androidx.compose.ui.Modifier.Node, rootHeightPx: Float): Boolean {
+private fun isBottomBarNode(node: androidx.compose.ui.Modifier.Node, rootHeightPx: Float): Boolean {
     return runCatching {
         val coordField = androidx.compose.ui.Modifier.Node::class.java.getDeclaredField("coordinator").apply { isAccessible = true }
         val coord = coordField.get(node) as androidx.compose.ui.layout.LayoutCoordinates
         val cls = Class.forName("androidx.compose.ui.layout.LayoutCoordinatesKt")
-        val mPos = cls.getMethod("boundsInWindow", androidx.compose.ui.layout.LayoutCoordinates::class.java)
-        val rect = mPos.invoke(null, coord) as androidx.compose.ui.geometry.Rect
+        val rect = cls.getMethod("boundsInWindow", androidx.compose.ui.layout.LayoutCoordinates::class.java).invoke(null, coord) as androidx.compose.ui.geometry.Rect
         rect.top > rootHeightPx * 0.7f && rect.top < rootHeightPx * 0.98f
     }.getOrDefault(true)
 }
-
-
-private suspend fun awaitLensCentered(ctrl: BottomLensController, targetCenter: Float, timeoutMs: Long) {
-    val startAt = android.os.SystemClock.uptimeMillis()
-    while (android.os.SystemClock.uptimeMillis() - startAt < timeoutMs) {
-        val pos = runCatching { ctrl.getCenterPx() }.getOrDefault(0f)
-        if (kotlin.math.abs(pos - targetCenter) <= 6f) return
-        kotlinx.coroutines.delay(12)
-    }
-}
-
