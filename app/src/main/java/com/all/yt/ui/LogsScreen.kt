@@ -27,6 +27,7 @@ fun LogsScreen(
     padding: PaddingValues,
     bottomPadding: Dp,
     onScrollState: (LazyListState) -> Unit,
+    topBarBlurEnabled: Boolean = true,
     navScrollConnection: NestedScrollConnection?,
     logs: List<GatewayLog>,
     accounts: List<Account> = emptyList(),
@@ -61,6 +62,7 @@ fun LogsScreen(
         padding = padding,
         bottomPadding = bottomPadding,
         onScrollState = onScrollState,
+        topBarBlurEnabled = topBarBlurEnabled,
         navScrollConnection = navScrollConnection,
     ) {
         item {

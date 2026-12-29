@@ -38,6 +38,7 @@ fun GatewayScreen(
     padding: PaddingValues,
     bottomPadding: Dp,
     onScrollState: (LazyListState) -> Unit,
+    topBarBlurEnabled: Boolean = true,
     navScrollConnection: NestedScrollConnection?,
     accounts: List<Account>,
     busy: Map<String, String>,
@@ -70,6 +71,7 @@ fun GatewayScreen(
         padding = padding,
         bottomPadding = bottomPadding,
         onScrollState = onScrollState,
+        topBarBlurEnabled = topBarBlurEnabled,
         navScrollConnection = navScrollConnection,
     ) {
         items(Channel.entries.size, key = { Channel.entries[it].id }) { index ->

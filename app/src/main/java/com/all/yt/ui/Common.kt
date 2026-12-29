@@ -68,12 +68,17 @@ fun PageList(
     onScrollState: (LazyListState) -> Unit,
     navScrollConnection: NestedScrollConnection?,
     itemSpacing: Dp = 18.dp,
+    topBarBlurEnabled: Boolean = true,
     content: LazyListScope.() -> Unit,
 ) {
     val listState = rememberLazyListState()
     LaunchedEffect(listState, onScrollState) { onScrollState(listState) }
     val scrolled = remember(listState) { derivedStateOf { listState.canScrollBackward } }
-    val blurProgress: () -> Float = remember(scrolled) { { if (scrolled.value) 1f else 0f } }
+    // 非当前选中页（Pager 预组合但尚未露到顶栏的相邻页）不做顶栏模糊离屏捕获，
+    // 避免同时录制 2~3 份离屏图层；当前激活页的顶栏模糊效果 100% 保留。
+    val blurProgress: () -> Float = remember(scrolled, topBarBlurEnabled) {
+        { if (topBarBlurEnabled && scrolled.value) 1f else 0f }
+    }
     Box(Modifier.fillMaxSize()) {
         GlasmioPageBody(
             contentPadding = PaddingValues(

@@ -47,6 +47,7 @@ internal fun ModelsScreen(
     padding: PaddingValues,
     bottomPadding: Dp,
     onScrollState: (LazyListState) -> Unit,
+    topBarBlurEnabled: Boolean = true,
     navScrollConnection: NestedScrollConnection?,
     accounts: List<Account>,
     models: List<ModelInfo>,
@@ -102,6 +103,7 @@ internal fun ModelsScreen(
         padding = padding,
         bottomPadding = bottomPadding,
         onScrollState = onScrollState,
+        topBarBlurEnabled = topBarBlurEnabled,
         navScrollConnection = navScrollConnection,
         itemSpacing = 0.dp,
     ) {

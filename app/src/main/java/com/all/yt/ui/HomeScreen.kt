@@ -35,6 +35,7 @@ fun HomeScreen(
     padding: PaddingValues,
     bottomPadding: Dp,
     onScrollState: (LazyListState) -> Unit,
+    topBarBlurEnabled: Boolean = true,
     navScrollConnection: NestedScrollConnection?,
     settings: AppSettings,
     stats: GatewayStats,
@@ -73,6 +74,7 @@ fun HomeScreen(
         padding = padding,
         bottomPadding = bottomPadding,
         onScrollState = onScrollState,
+        topBarBlurEnabled = topBarBlurEnabled,
         navScrollConnection = navScrollConnection,
     ) {
         item {

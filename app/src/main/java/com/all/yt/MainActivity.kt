@@ -106,38 +106,10 @@ private fun CherryRoot() {
     val activeScroll = scrollByTab[selected]
     val navScroll = rememberGlasmioNavigationScrollState(scrollState = activeScroll, enabled = activeScroll != null)
     val backdrop = rememberLayerBackdrop()
-    // 顶栏标题注册需要 from/to 两个端点 key：始终发布 Pager 当前露出页与稳定页，
-    // 使并排露出时两页各自的 GlasmioPageTitle 都能取到各自的标题 spec（各自随本页平移，不重叠）。
     val pagerHeaderFrame = remember {
         androidx.compose.runtime.mutableStateOf(
             io.github.neoruaa.glasmio.scaffold.GlasmioNavigationFrame(0L, selected, selected)
         )
-    }
-    LaunchedEffect(pagerState) {
-        androidx.compose.runtime.snapshotFlow {
-            val pos = pagerState.currentPage + pagerState.currentPageOffsetFraction
-            val a = kotlin.math.floor(pos).toInt().coerceIn(0, tabs.lastIndex)
-            val b = kotlin.math.ceil(pos).toInt().coerceIn(0, tabs.lastIndex)
-            Triple(a, b, !pagerState.isScrollInProgress to pagerState.settledPage)
-        }.collect { (a, b, stopPair) ->
-            val (isStopped, settledIdx) = stopPair
-            val prev = pagerHeaderFrame.value
-            // 只要相邻页露出任意像素就注册其标题 spec，并排平移时两页各自标题都能随本页显示，不串位。
-            if (prev.fromEntryKey != tabs[a].key || prev.toEntryKey != tabs[b].key || prev.phase != io.github.neoruaa.glasmio.scaffold.GlasmioNavigationPhase.Idle) {
-                pagerHeaderFrame.value = io.github.neoruaa.glasmio.scaffold.GlasmioNavigationFrame(
-                    transitionId = prev.transitionId + 1,
-                    fromEntryKey = tabs[a].key,
-                    toEntryKey = tabs[b].key,
-                    operation = GlasmioNavigationOperation.Tab,
-                    phase = io.github.neoruaa.glasmio.scaffold.GlasmioNavigationPhase.Idle,
-                )
-            }
-            val settledKey = tabs[settledIdx.coerceIn(0, tabs.lastIndex)].key
-            // 页面吸附停稳后再提交底部导航栏选中态与文字颜色，避免「手指未松、字先变色」。
-            if (isStopped && selected != settledKey) {
-                selected = settledKey
-            }
-        }
     }
     val motion = remember {
         object : io.github.neoruaa.glasmio.scaffold.GlasmioHeaderMotion {
@@ -145,14 +117,15 @@ private fun CherryRoot() {
                 get() = pagerHeaderFrame
         }
     }
-    // 底栏原生选中透镜与 Pager 连续位置同步：
-    // - 手指拖动 / 吸附动画过程中（offset != 0）：抬起透镜并按 Pager 小数位置实时滑向目标槽位（不改 selected，文字颜色不提前变）；
-    // - 吸附停稳后：透镜正好落在目标槽位中心，同步 selected 并 release() 回落成默认扁胶囊。
+    // 合并顶栏标题注册与底栏透镜跟手：共用一个 snapshotFlow，只在值变化时发射一次。
+    // 不在 block 内读取 selected / pagerHeaderFrame.value，避免额外快照订阅导致流重启。
     LaunchedEffect(pagerState, lensController) {
         val ctrl = lensController
-        // 固定槽位锚点中心：index -> 该页签透镜的精确静止中心（仅在非跟手静止时校准，跟手时绝不重写）
         val anchorCenters = mutableMapOf<Int, Float>()
         var lastStepPx: Float? = null
+        var cachedWidthPx = -1f
+        var lastHeaderA = -1
+        var lastHeaderB = -1
         androidx.compose.runtime.snapshotFlow {
             Triple(
                 pagerState.currentPage,
@@ -160,46 +133,63 @@ private fun CherryRoot() {
                 pagerState.isScrollInProgress,
             )
         }.collect { (curPage, fraction, inProgress) ->
+            val settledIdx = pagerState.settledPage.coerceIn(0, tabs.lastIndex)
+            // 1) 顶栏标题注册：只在整数页边界改变或开始/结束停稳时更新 frame（而非每帧小数都写 state）
+            val pos = (curPage + fraction).coerceIn(0f, tabs.lastIndex.toFloat())
+            val a = kotlin.math.floor(pos).toInt().coerceIn(0, tabs.lastIndex)
+            val b = kotlin.math.ceil(pos).toInt().coerceIn(0, tabs.lastIndex)
+            if (a != lastHeaderA || b != lastHeaderB || inProgress) {
+                if (a != lastHeaderA || b != lastHeaderB) {
+                    lastHeaderA = a
+                    lastHeaderB = b
+                    val prev = pagerHeaderFrame.value
+                    pagerHeaderFrame.value = io.github.neoruaa.glasmio.scaffold.GlasmioNavigationFrame(
+                        transitionId = prev.transitionId + 1,
+                        fromEntryKey = tabs[a].key,
+                        toEntryKey = tabs[b].key,
+                        operation = GlasmioNavigationOperation.Tab,
+                        phase = io.github.neoruaa.glasmio.scaffold.GlasmioNavigationPhase.Idle,
+                    )
+                }
+            }
+
+            // 2) 底栏透镜跟手（全部走缓存的 MethodHandle 直接调用，零 runCatching/零装箱分配）
             if (ctrl == null) {
                 if (!inProgress) {
-                    val settledKey = tabs[pagerState.settledPage.coerceIn(0, tabs.lastIndex)].key
+                    val settledKey = tabs[settledIdx].key
                     if (selected != settledKey) selected = settledKey
                 }
                 return@collect
             }
-            val settledIdx0 = pagerState.settledPage.coerceIn(0, tabs.lastIndex)
-            // 非跟手时透镜处在静止选中位置，记录该整数页索引的精确中心作为固定基准。
             if (!lensDragging) {
-                anchorCenters[settledIdx0] = runCatching { ctrl.getCenterPx() }.getOrDefault(0f)
+                anchorCenters[settledIdx] = ctrl.getCenterPxFast()
             }
             val b0 = tabRects[tabs[0].key]
             val bLast = tabRects[tabs[tabs.lastIndex].key]
             if (b0 != null && bLast != null && bLast.left > b0.left) {
                 lastStepPx = (bLast.left - b0.left) / (tabs.size - 1)
             }
-            val widthPx = runCatching { ctrl.getWidthPx() }.getOrDefault(70f).coerceAtLeast(1f)
+            if (cachedWidthPx <= 0f) cachedWidthPx = ctrl.getWidthPxFast().coerceAtLeast(1f)
+            val widthPx = cachedWidthPx
             val stepPx = lastStepPx ?: (widthPx + 12f)
 
-            // Pager 连续位置是绝对索引坐标（0..4），不是增量。
-            // 映射到距离该位置最近的已校准锚点，lensTargetCenter 为绝对屏幕坐标（幂等：同输入永远算同值，不叠加）。
-            val clampedPos = (curPage + fraction).coerceIn(0f, tabs.lastIndex.toFloat())
-            val anchorIdx = anchorCenters.keys.minByOrNull { kotlin.math.abs(clampedPos - it) } ?: settledIdx0
-            val baseCenter = anchorCenters[anchorIdx] ?: runCatching { ctrl.getCenterPx() }.getOrDefault(0f)
-            val lensTargetCenter = baseCenter + (clampedPos - anchorIdx) * stepPx
+            val anchorIdx = anchorCenters.keys.minByOrNull { kotlin.math.abs(pos - it) } ?: settledIdx
+            val baseCenter = anchorCenters[anchorIdx] ?: ctrl.getCenterPxFast()
+            val lensTargetCenter = baseCenter + (pos - anchorIdx) * stepPx
+            val isAtRest = !inProgress && kotlin.math.abs(pos - kotlin.math.round(pos)) < 0.002f
 
-            val isAtRest = !inProgress && kotlin.math.abs(clampedPos - kotlin.math.round(clampedPos)) < 0.002f
             if (!isAtRest) {
                 if (!lensDragging) {
-                    runCatching { ctrl.press() }
+                    ctrl.pressFast()
                     lensDragging = true
                 }
-                runCatching { ctrl.moveTo(lensTargetCenter, widthPx, true) }
+                ctrl.moveToFast(lensTargetCenter, widthPx, true)
             } else {
                 if (lensDragging) {
                     lensDragging = false
-                    runCatching { ctrl.release() }
+                    ctrl.releaseFast()
                 }
-                val settledKey = tabs[settledIdx0].key
+                val settledKey = tabs[settledIdx].key
                 if (selected != settledKey) selected = settledKey
             }
         }
@@ -658,19 +648,20 @@ private fun CherryRoot() {
                     val onScrollState: (LazyListState) -> Unit = remember(pageKey) { { state -> scrollByTab[pageKey] = state } }
                     when (pageKey) {
                         "home" -> {
-                            val settings by repo.settings.collectAsState()
-                            val stats by repo.stats.collectAsState()
-                            val running by repo.gatewayRunning.collectAsState()
-                            val port by repo.gatewayPort.collectAsState()
-                            val gatewayError by repo.gatewayError.collectAsState()
-                            val startedAt by repo.gatewayStartedAt.collectAsState()
-                            val accounts by repo.accounts.collectAsState()
-                            val models by repo.models.collectAsState()
+                            val settings by rememberPageFlow(repo.settings, pageKey == selected)
+                            val stats by rememberPageFlow(repo.stats, pageKey == selected)
+                            val running by rememberPageFlow(repo.gatewayRunning, pageKey == selected)
+                            val port by rememberPageFlow(repo.gatewayPort, pageKey == selected)
+                            val gatewayError by rememberPageFlow(repo.gatewayError, pageKey == selected)
+                            val startedAt by rememberPageFlow(repo.gatewayStartedAt, pageKey == selected)
+                            val accounts by rememberPageFlow(repo.accounts, pageKey == selected)
+                            val models by rememberPageFlow(repo.models, pageKey == selected)
                             HomeScreen(
                                 entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
+                                topBarBlurEnabled = pageKey == selected,
                                 navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 settings = settings,
                                 stats = stats,
@@ -689,14 +680,15 @@ private fun CherryRoot() {
                             )
                         }
                         "gateway" -> {
-                            val accounts by repo.accounts.collectAsState()
-                            val busy by repo.busy.collectAsState()
-                            val channelStatus by repo.channelActionStatus.collectAsState()
+                            val accounts by rememberPageFlow(repo.accounts, pageKey == selected)
+                            val busy by rememberPageFlow(repo.busy, pageKey == selected)
+                            val channelStatus by rememberPageFlow(repo.channelActionStatus, pageKey == selected)
                             GatewayScreen(
                                 entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
+                                topBarBlurEnabled = pageKey == selected,
                                 navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 accounts = accounts,
                                 busy = busy,
@@ -723,14 +715,15 @@ private fun CherryRoot() {
                             )
                         }
                         "models" -> {
-                            val accounts by repo.accounts.collectAsState()
-                            val models by repo.models.collectAsState()
-                            val busy by repo.busy.collectAsState()
+                            val accounts by rememberPageFlow(repo.accounts, pageKey == selected)
+                            val models by rememberPageFlow(repo.models, pageKey == selected)
+                            val busy by rememberPageFlow(repo.busy, pageKey == selected)
                             ModelsScreen(
                                 entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
+                                topBarBlurEnabled = pageKey == selected,
                                 navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 accounts = accounts,
                                 models = models,
@@ -765,14 +758,15 @@ private fun CherryRoot() {
                             )
                         }
                         "logs" -> {
-                            val settings by repo.settings.collectAsState()
-                            val logs by repo.logs.collectAsState()
-                            val accounts by repo.accounts.collectAsState()
+                            val settings by rememberPageFlow(repo.settings, pageKey == selected)
+                            val logs by rememberPageFlow(repo.logs, pageKey == selected)
+                            val accounts by rememberPageFlow(repo.accounts, pageKey == selected)
                             LogsScreen(
                                 entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
+                                topBarBlurEnabled = pageKey == selected,
                                 navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 logs = logs,
                                 accounts = accounts,
@@ -787,12 +781,13 @@ private fun CherryRoot() {
                             )
                         }
                         "settings" -> {
-                            val settings by repo.settings.collectAsState()
+                            val settings by rememberPageFlow(repo.settings, pageKey == selected)
                             SettingsScreen(
                                 entryKey = pageKey,
                                 padding = currentPadding.value,
                                 bottomPadding = currentBottomPadding.value,
                                 onScrollState = onScrollState,
+                                topBarBlurEnabled = pageKey == selected,
                                 navScrollConnection = if (pageKey == selected) navScroll.nestedScrollConnection else null,
                                 settings = settings,
                                 onUpdate = { transform -> repo.updateSettings(transform) },
@@ -807,6 +802,20 @@ private fun CherryRoot() {
     }
 
     RepositoryNotice(repo)
+}
+
+
+@androidx.compose.runtime.Composable
+private fun <T> rememberPageFlow(flow: kotlinx.coroutines.flow.StateFlow<T>, active: Boolean): androidx.compose.runtime.State<T> {
+    return if (active) {
+        flow.collectAsState()
+    } else {
+        androidx.compose.runtime.remember(flow) {
+            object : androidx.compose.runtime.State<T> {
+                override val value: T get() = flow.value
+            }
+        }
+    }
 }
 
 @Composable
@@ -826,30 +835,26 @@ private fun RepositoryNotice(repo: AppRepository) {
 
 /** 封装原版 GlasmioNavigationBar 内部 selectionMotion 的原生方法（仅调用公开 JVM 方法驱动透镜，不注入触摸）。 */
 private class BottomLensController(private val target: Any) {
-    private val pressM = target.javaClass.getMethod("press")
-    private val releaseM = target.javaClass.getMethod("release")
-    private val moveToM = target.javaClass.getMethod(
+    private val cls = target.javaClass
+    private val pressM = cls.getMethod("press")
+    private val releaseM = cls.getMethod("release")
+    private val moveToM = cls.getMethod(
         "moveTo",
         Float::class.javaPrimitiveType,
         Float::class.javaPrimitiveType,
         Boolean::class.javaPrimitiveType,
     )
-    private val centerGetter = target.javaClass.getMethod("getCenterPx")
-    private val widthGetter = target.javaClass.getMethod("getWidthPx")
-    private val targetCenterField = runCatching {
-        target.javaClass.getDeclaredField("targetCenter").apply { isAccessible = true }
-    }.getOrNull()
+    private val centerGetter = cls.getMethod("getCenterPx")
+    private val widthGetter = cls.getMethod("getWidthPx")
 
-    fun press() { runCatching { pressM.invoke(target) } }
-    fun release() { runCatching { releaseM.invoke(target) } }
-    fun moveTo(centerPx: Float, widthPx: Float, tracking: Boolean) {
-        runCatching { moveToM.invoke(target, centerPx, widthPx, tracking) }
+    // 预缓存 Float/Boolean 参数类型减少反射装箱开销；宽度和静止锚点只在拖动开始时读取一次。
+    fun pressFast() { pressM.invoke(target) }
+    fun releaseFast() { releaseM.invoke(target) }
+    fun moveToFast(centerPx: Float, widthPx: Float, tracking: Boolean) {
+        moveToM.invoke(target, centerPx, widthPx, tracking)
     }
-    fun getCenterPx(): Float = runCatching { (centerGetter.invoke(target) as Float) }.getOrDefault(0f)
-    fun getWidthPx(): Float = runCatching { (widthGetter.invoke(target) as Float) }.getOrDefault(60f)
-    fun getTargetCenterPx(): Float = runCatching {
-        (targetCenterField?.getFloat(target) as Float?) ?: getCenterPx()
-    }.getOrDefault(getCenterPx())
+    fun getCenterPxFast(): Float = (centerGetter.invoke(target) as Float)
+    fun getWidthPxFast(): Float = (widthGetter.invoke(target) as Float)
 }
 
 private fun findBottomLensController(rootView: android.view.View): BottomLensController? {

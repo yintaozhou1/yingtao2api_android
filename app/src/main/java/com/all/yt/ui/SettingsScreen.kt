@@ -37,6 +37,7 @@ fun SettingsScreen(
     padding: PaddingValues,
     bottomPadding: Dp,
     onScrollState: (LazyListState) -> Unit,
+    topBarBlurEnabled: Boolean = true,
     navScrollConnection: NestedScrollConnection?,
     settings: AppSettings,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
@@ -89,6 +90,7 @@ fun SettingsScreen(
         padding = padding,
         bottomPadding = bottomPadding,
         onScrollState = onScrollState,
+        topBarBlurEnabled = topBarBlurEnabled,
         navScrollConnection = navScrollConnection,
     ) {
         item {
