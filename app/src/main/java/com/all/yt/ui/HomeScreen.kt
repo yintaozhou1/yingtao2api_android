@@ -2,11 +2,15 @@ package com.all.yt.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
@@ -43,6 +47,9 @@ fun HomeScreen(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onCopy: (String, String, Boolean) -> Unit,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit,
+    onGenerateKey: () -> String,
+    onNotify: (String) -> Unit,
 ) {
     val actualPort = if (running && port > 0) port else settings.gatewayPort
     val baseUrl = "http://127.0.0.1:$actualPort/v1"
@@ -56,6 +63,9 @@ fun HomeScreen(
     }
     val activeAccounts = remember(accounts) { accounts.count { !it.needsRelogin && !it.disabled } }
     val palette = LocalCherryPalette.current
+    var portDialogVisible by remember { mutableStateOf(false) }
+    var portInput by remember { mutableStateOf(TextFieldValue(settings.gatewayPort.toString())) }
+    var portError by remember { mutableStateOf("") }
 
     PageList(
         entryKey = entryKey,
@@ -163,9 +173,61 @@ fun HomeScreen(
                             title = "本地密钥",
                             subtitle = keyText,
                             systemName = "key",
-                            trailing = if (settings.keyEnabled) {
-                                { CopyButton(onClick = { onCopy("本地密钥", settings.localKey, true) }) }
-                            } else null,
+                            trailing = {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (settings.keyEnabled) {
+                                        CopyButton(onClick = { onCopy("本地密钥", settings.localKey, true) })
+                                    }
+                                    GlasmioIconButton(
+                                        onClick = {
+                                            val enable = !settings.keyEnabled
+                                            if (enable && settings.localKey.length != 7) {
+                                                val generated = onGenerateKey()
+                                                onUpdate { it.copy(keyEnabled = true, localKey = generated) }
+                                            } else {
+                                                onUpdate { it.copy(keyEnabled = enable) }
+                                            }
+                                        },
+                                        size = 32.dp,
+                                    ) {
+                                        SfIcon(
+                                            systemName = if (settings.keyEnabled) "key.fill" else "key",
+                                            contentDescription = if (settings.keyEnabled) "关闭本地密钥" else "开启本地密钥",
+                                            size = 16.dp,
+                                            tint = if (settings.keyEnabled) palette.blue else GlasmioTheme.colors.secondaryContent,
+                                        )
+                                    }
+                                    GlasmioIconButton(
+                                        onClick = {
+                                            val generated = onGenerateKey()
+                                            onUpdate { it.copy(localKey = generated, keyEnabled = true) }
+                                        },
+                                        size = 32.dp,
+                                    ) {
+                                        SfIcon(
+                                            systemName = "shuffle",
+                                            contentDescription = "随机密钥并启用",
+                                            size = 16.dp,
+                                            tint = palette.blue,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                        GlasmioListRow(
+                            title = "网关端口",
+                            subtitle = if (running) "当前监听 $actualPort · 修改后需重启网关" else "监听 127.0.0.1 · 点击修改端口",
+                            systemName = "network",
+                            detail = settings.gatewayPort.toString(),
+                            onClick = {
+                                portInput = TextFieldValue(settings.gatewayPort.toString())
+                                portError = ""
+                                portDialogVisible = true
+                            },
+                            showDisclosure = true,
                         )
                     }
                 }
@@ -203,6 +265,58 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    if (portDialogVisible) {
+        GlasmioAlertDialog(
+            onDismissRequest = { portDialogVisible = false },
+            title = "修改网关端口",
+            message = if (running) "当前网关正在运行，保存后需停止并重新启动网关才会使用新端口。" else "监听地址固定为 127.0.0.1，端口范围 1024 - 65535。",
+            content = {
+                GlasmioAlertFieldGroup {
+                    GlasmioAlertTextField(
+                        value = portInput,
+                        onValueChange = {
+                            val digits = it.text.filter(Char::isDigit).take(5)
+                            if (digits != it.text) {
+                                portInput = TextFieldValue(digits, selection = TextRange(digits.length))
+                            } else {
+                                portInput = it
+                            }
+                            portError = ""
+                        },
+                        placeholder = "1024 - 65535",
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    )
+                    if (portError.isNotBlank()) {
+                        Text(
+                            text = portError,
+                            style = IosTypography.footnote,
+                            color = GlasmioTheme.colors.destructive,
+                            modifier = Modifier.padding(start = 16.dp, bottom = 4.dp),
+                        )
+                    }
+                }
+            },
+            buttons = listOf(
+                GlasmioAlertButtonSpec("取消", { portDialogVisible = false }, GlasmioAlertButtonRole.Cancel),
+                GlasmioAlertButtonSpec("保存", {
+                    val value = portInput.text.toIntOrNull()
+                    when {
+                        value == null || value !in 1024..65535 -> portError = "端口必须是 1024 - 65535 之间的整数"
+                        value == settings.gatewayPort -> portDialogVisible = false
+                        else -> {
+                            onUpdate { it.copy(gatewayPort = value) }
+                            portDialogVisible = false
+                            onNotify(
+                                if (running) "端口已保存为 $value，重启网关后生效"
+                                else "端口已保存为 $value"
+                            )
+                        }
+                    }
+                }),
+            ),
+        )
     }
 }
 

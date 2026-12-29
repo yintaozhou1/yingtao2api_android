@@ -11,15 +11,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -30,10 +27,6 @@ import com.all.yt.BuildConfig
 import com.all.yt.data.AppRepository
 import com.all.yt.data.AppSettings
 import com.all.yt.service.GatewayService
-import io.github.neoruaa.glasmio.core.GlasmioTheme
-import io.github.neoruaa.glasmio.core.IosTypography
-import io.github.neoruaa.glasmio.glass.GlassEmphasis
-import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -63,9 +56,6 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    var portText by remember { mutableStateOf(settings.gatewayPort.toString()) }
-    var keyText by remember { mutableStateOf(settings.localKey) }
-    var keyError by remember { mutableStateOf("") }
     var clearConfirm by remember { mutableStateOf(false) }
     var diffusion by remember(settings.glassDiffusion) { mutableFloatStateOf(settings.glassDiffusion) }
     var routingExpanded by rememberSaveable { mutableStateOf(false) }
@@ -73,9 +63,6 @@ fun SettingsScreen(
     var themeExpanded by rememberSaveable { mutableStateOf(false) }
     var keepAliveExpanded by rememberSaveable { mutableStateOf(false) }
     var aboutExpanded by rememberSaveable { mutableStateOf(false) }
-
-    LaunchedEffect(settings.gatewayPort) { portText = settings.gatewayPort.toString() }
-    LaunchedEffect(settings.localKey) { keyText = settings.localKey }
 
     val notificationGranted = remember(resumeTick) {
         Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -104,124 +91,6 @@ fun SettingsScreen(
         onScrollState = onScrollState,
         navScrollConnection = navScrollConnection,
     ) {
-        item {
-            SectionTitle("网关")
-            GlasmioCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.fillMaxWidth()) {
-                    GlasmioGroupedList(framed = false) {
-                        GlasmioListRow(
-                            title = "网关端口",
-                            subtitle = "监听 127.0.0.1，修改后需重启网关",
-                            systemName = "network",
-                            showTopSeparator = false,
-                        )
-                        GlasmioTextField(
-                            value = portText,
-                            onValueChange = { portText = it.filter(Char::isDigit).take(5) },
-                            placeholder = "1024 - 65535",
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        )
-                        GlasmioListRow(
-                            title = "启用本地密钥",
-                            subtitle = "长度固定 7 位；关闭时客户端无需 Authorization",
-                            systemName = "key",
-                            trailing = {
-                                GlasmioSwitch(
-                                    checked = settings.keyEnabled,
-                                    onCheckedChange = { enabled ->
-                                        if (enabled && keyText.length != 7) {
-                                            keyError = "密钥必须为 7 位"
-                                        } else {
-                                            keyError = ""
-                                            onUpdate {
-                                                if (enabled) it.copy(keyEnabled = true, localKey = keyText)
-                                                else it.copy(keyEnabled = false)
-                                            }
-                                        }
-                                    },
-                                )
-                            },
-                        )
-                        GlasmioTextField(
-                            value = keyText,
-                            onValueChange = {
-                                keyText = it.filter { c -> c.isLetterOrDigit() }.take(7)
-                                keyError = ""
-                            },
-                            placeholder = "7 位本地密钥",
-                            trailing = { CopyButton(onClick = { copyToClipboard(context, "本地密钥", keyText, sensitive = true) }) },
-                        )
-                    }
-                    if (keyError.isNotBlank()) {
-                        Text(keyError, style = IosTypography.footnote, color = GlasmioTheme.colors.destructive, modifier = Modifier.padding(horizontal = 20.dp))
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        GlasmioButton(
-                            onClick = {
-                                val port = portText.toIntOrNull()
-                                if (port == null || port !in 1024..65535) {
-                                    repo.postNotice("端口必须是 1024 - 65535 之间的整数")
-                                } else {
-                                    onUpdate { it.copy(gatewayPort = port) }
-                                    repo.postNotice("端口已保存为 $port，重启网关后生效")
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            emphasis = GlassEmphasis.Prominent,
-                        ) {
-                            SfIcon("checkmark", contentDescription = null, size = 16.dp)
-                            Spacer(Modifier.width(4.dp))
-                            Text("保存端口")
-                        }
-                        GlasmioButton(
-                            onClick = { repo.randomizeKey() },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            SfIcon("arrow.clockwise", contentDescription = null, size = 16.dp)
-                            Spacer(Modifier.width(4.dp))
-                            Text("随机密钥")
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        GlasmioButton(
-                            onClick = {
-                                if (keyText.length != 7) {
-                                    keyError = "密钥必须为 7 位"
-                                } else {
-                                    keyError = ""
-                                    onUpdate { it.copy(localKey = keyText) }
-                                    repo.postNotice("本地密钥已保存")
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            SfIcon("key", contentDescription = null, size = 16.dp)
-                            Spacer(Modifier.width(4.dp))
-                            Text("保存密钥")
-                        }
-                        GlasmioButton(
-                            onClick = {
-                                keyText = repo.randomKey()
-                                keyError = ""
-                                onUpdate { it.copy(localKey = keyText, keyEnabled = true) }
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            SfIcon("die.face.5", contentDescription = null, size = 16.dp)
-                            Spacer(Modifier.width(4.dp))
-                            Text("生成并启用")
-                        }
-                    }
-                }
-            }
-        }
-
         item(key = "settings:routingExpanded") {
             CollapsibleSectionHeader(
                 title = "模型分流与缓存粘性",

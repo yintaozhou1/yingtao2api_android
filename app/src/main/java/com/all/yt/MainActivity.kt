@@ -578,6 +578,9 @@ private fun CherryRoot() {
                             onStart = ::startGateway,
                             onStop = { GatewayService.stop(context) },
                             onCopy = { label, text, sensitive -> copyToClipboard(context, label, text, sensitive) },
+                            onUpdate = { transform -> repo.updateSettings(transform) },
+                            onGenerateKey = { repo.randomKey() },
+                            onNotify = { message -> repo.postNotice(message) },
                         )
                     }
                     "gateway" -> {
