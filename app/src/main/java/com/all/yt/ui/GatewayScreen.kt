@@ -1,14 +1,21 @@
 package com.all.yt.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.text.style.TextOverflow
+import io.github.neoruaa.glasmio.core.LocalGlasmioShapes
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -74,25 +81,61 @@ fun GatewayScreen(
             val refreshBusy = busy["refresh-channel:${channel.id}"]
             val checkinBusy = busy["checkin-channel:${channel.id}"]
             val cardBusy = refreshBusy ?: checkinBusy
-            GlasmioCard(Modifier.fillMaxWidth()) {
+            val accent = Color(android.graphics.Color.parseColor(channel.accentHex))
+            val colors = GlasmioTheme.colors
+            // 深色背景下把图标前景色调亮一档，避免深蓝图标压在深蓝底上看不清。
+            val accentInk = if (colors.isDark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.28f) else accent
+            val cardShape = LocalGlasmioShapes.current.medium
+            // 四个渠道各自的浅色 tint 底色（基于 elevatedBackground 不透明化），
+            // 同时用 glasmioControlBackground 让子级玻璃按钮采样到这张着色卡片本身。
+            val cardBackground = remember(channel.id, colors.elevatedBackground, colors.isDark, colors.groupedBackground) {
+                val tintAlpha = if (colors.isDark) 0.18f else 0.10f
+                val base = colors.elevatedBackground.compositeOver(colors.groupedBackground.copy(alpha = 1f))
+                accent.copy(alpha = tintAlpha).compositeOver(base)
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .glasmioControlBackground(cardBackground, cardShape)
+                    .clip(cardShape)
+                    .border(0.5.dp, accent.copy(alpha = 0.28f), cardShape),
+            ) {
                 Column(Modifier.fillMaxWidth()) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .background(accent.copy(alpha = 0.85f)),
+                    )
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 18.dp, end = 12.dp, bottom = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 14.dp, end = 12.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(10.dp).background(androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(channel.accentHex)), CircleShape))
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
+                        Box(
+                            Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(accent.copy(alpha = if (colors.isDark) 0.30f else 0.18f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SfIcon(channel.iconName, contentDescription = null, size = 19.dp, tint = accentInk)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
                                 text = channel.displayName,
                                 style = IosTypography.title3,
                                 fontWeight = FontWeight.SemiBold,
-                                color = GlasmioTheme.colors.content,
+                                color = colors.content,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = if (channelAccounts.isEmpty()) "未登录" else "已登录 ${channelAccounts.size} 个账号",
                                 style = IosTypography.footnote,
-                                color = GlasmioTheme.colors.secondaryContent,
+                                color = colors.secondaryContent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         GlasmioButton(
@@ -129,7 +172,23 @@ fun GatewayScreen(
                                 GlasmioListRow(
                                     title = account.displayLabel,
                                     subtitle = status,
-                                    systemName = if (account.needsRelogin) "exclamationmark.triangle" else "person.fill",
+                                    leading = {
+                                        val accountTint = if (account.needsRelogin) colors.destructive else accentInk
+                                        Box(
+                                            Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .background(accountTint.copy(alpha = if (colors.isDark) 0.28f else 0.16f)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            SfIcon(
+                                                if (account.needsRelogin) "exclamationmark.triangle" else channel.iconName,
+                                                contentDescription = null,
+                                                size = 16.dp,
+                                                tint = accountTint,
+                                            )
+                                        }
+                                    },
                                     showTopSeparator = idx > 0,
                                     trailing = {
                                         GlasmioIconButton(

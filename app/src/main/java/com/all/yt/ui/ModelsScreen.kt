@@ -3,6 +3,7 @@ package com.all.yt.ui
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CornerSize
@@ -47,8 +48,6 @@ internal fun ModelsScreen(
     navScrollConnection: NestedScrollConnection?,
     accounts: List<Account>,
     models: List<ModelInfo>,
-    whitelistOnly: Boolean,
-    onToggleWhitelist: (Boolean) -> Unit,
     onSetModelEnabled: (String, Boolean) -> Unit,
     onSelectAll: (String?, Boolean) -> Unit,
     onInvert: (String?) -> Unit,
@@ -103,43 +102,7 @@ internal fun ModelsScreen(
         navScrollConnection = navScrollConnection,
         itemSpacing = 0.dp,
     ) {
-        item {
-            GlasmioCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
-                Column(Modifier.fillMaxWidth()) {
-                    GlasmioGroupedList(framed = false) {
-                        GlasmioListRow(
-                            title = "仅使用白名单模型",
-                            subtitle = "开启后网关只暴露已选模型；关闭后全部已获取模型可用",
-                            systemName = "checkmark.shield",
-                            showTopSeparator = false,
-                            trailing = { GlasmioSwitch(checked = whitelistOnly, onCheckedChange = onToggleWhitelist) },
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        GlasmioButton(
-                            onClick = { onSelectAll(null, true) },
-                            modifier = Modifier.weight(1f),
-                            size = GlasmioButtonSize.Small,
-                        ) { Text("全部全选") }
-                        GlasmioButton(
-                            onClick = { onInvert(null) },
-                            modifier = Modifier.weight(1f),
-                            size = GlasmioButtonSize.Small,
-                        ) { Text("全部反选") }
-                        GlasmioButton(
-                            onClick = { onSelectAll(null, false) },
-                            modifier = Modifier.weight(1f),
-                            size = GlasmioButtonSize.Small,
-                        ) { Text("全部取消") }
-                    }
-                }
-            }
-        }
-
-        item {
+        item(key = "logged-in-accounts") {
             GlasmioCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
                 Column(Modifier.fillMaxWidth()) {
                     Text(
@@ -165,10 +128,10 @@ internal fun ModelsScreen(
             }
         }
 
-        item {
+        item(key = "upstream-models-title") {
             Text(
                 text = "上游模型与倍率",
-                modifier = Modifier.padding(top = 18.dp),
+                modifier = Modifier.padding(top = 18.dp, bottom = 4.dp),
                 style = IosTypography.title3,
                 fontWeight = FontWeight.SemiBold,
                 color = GlasmioTheme.colors.content,
@@ -182,7 +145,7 @@ internal fun ModelsScreen(
             item(key = "group:${channel.id}") {
                 val background = GlasmioTheme.colors.elevatedBackground
                 Column(
-                    Modifier.fillMaxWidth().padding(top = 18.dp)
+                    Modifier.fillMaxWidth().padding(top = 14.dp)
                         // 展开/收起时卡片高度用弹性动画过渡，不再硬切。
                         .animateContentSize(
                             spring(dampingRatio = 0.86f, stiffness = 420f),
@@ -190,51 +153,57 @@ internal fun ModelsScreen(
                         .glasmioControlBackground(background, if (expanded) firstShape else cardShape),
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 18.dp, end = 16.dp, bottom = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = channelModels.isNotEmpty()) {
+                                expandedChannels = ArrayList(expandedChannels).apply {
+                                    if (!remove(channel.id)) add(channel.id)
+                                }
+                            }
+                            .padding(start = 20.dp, top = 14.dp, end = 12.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
                                 text = channel.displayName,
                                 style = IosTypography.title3,
                                 fontWeight = FontWeight.SemiBold,
                                 color = GlasmioTheme.colors.content,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = "${channelModels.size} 个模型 · 已选 ${channelModels.count { it.enabled }} 个",
                                 style = IosTypography.footnote,
                                 color = GlasmioTheme.colors.secondaryContent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        GlasmioButton(
+                        GlasmioIconButton(
                             onClick = { onSync(channel.id) },
-                            size = GlasmioButtonSize.Small,
+                            size = 40.dp,
                             enabled = hasActiveAccount,
                         ) {
-                            SfIcon("arrow.clockwise", contentDescription = null, size = 14.dp)
-                            Spacer(Modifier.width(4.dp))
-                            Text("同步")
+                            SfIcon("arrow.clockwise", contentDescription = "同步${channel.displayName}模型", size = 17.dp)
                         }
-                        Spacer(Modifier.width(2.dp))
-                        GlasmioIconButton(
-                            onClick = {
-                                expandedChannels = ArrayList(expandedChannels).apply {
-                                    if (!remove(channel.id)) add(channel.id)
-                                }
-                            },
-                            size = 34.dp,
-                            enabled = channelModels.isNotEmpty(),
+                        Spacer(Modifier.width(4.dp))
+                        // 与设置页折叠分组一致：裸箭头，不再套玻璃圆钮。
+                        Box(
+                            modifier = Modifier.size(32.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
                             RotatingChevron(
                                 expanded = expanded,
                                 contentDescription = if (expanded) "收起${channel.displayName}模型列表" else "展开${channel.displayName}模型列表",
+                                tint = if (channelModels.isEmpty()) GlasmioTheme.colors.tertiaryContent else GlasmioTheme.colors.secondaryContent,
                             )
                         }
                     }
 
                     if (channelModels.isEmpty()) {
                         Text(
-                            text = if (!hasActiveAccount) "登录账号后自动获取模型" else "暂无模型，点击同步",
+                            text = if (!hasActiveAccount) "登录账号后自动获取模型" else "暂无模型，点右上角刷新图标获取",
                             style = IosTypography.footnote,
                             color = GlasmioTheme.colors.secondaryContent,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),

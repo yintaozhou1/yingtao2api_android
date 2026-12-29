@@ -93,6 +93,10 @@ class AppRepository private constructor() {
 
     private val sticky = ConcurrentHashMap<String, StickyEntry>()
     private val roundRobin = ConcurrentHashMap<String, AtomicInteger>()
+    /** 账号级限流/额度冷却：accountId -> 解封时间戳（跨模型共享，账号被限流时换号不烧池）。 */
+    private val accountCooldownUntil = ConcurrentHashMap<String, Long>()
+    /** 账号×模型级冷却："accountId|modelId" -> 解封时间戳（如单模型限流、套餐不含该模型）。 */
+    private val modelCooldownUntil = ConcurrentHashMap<String, Long>()
     data class StickyEntry(val accountId: String, val expiresAt: Long)
 
     fun init(context: Context) {
@@ -109,6 +113,10 @@ class AppRepository private constructor() {
         var settingsValue = loadedSettings
         if (settingsValue.localKey.length != 7) {
             settingsValue = settingsValue.copy(localKey = randomKey())
+        }
+        // 白名单模式固定开启（模型页顶部开关已移除），旧设置里的 false 在启动时归一化。
+        if (!settingsValue.whitelistOnly) {
+            settingsValue = settingsValue.copy(whitelistOnly = true)
         }
         _settings.value = settingsValue
 
@@ -301,10 +309,9 @@ class AppRepository private constructor() {
     fun modelByKey(key: String): ModelInfo? = _models.value.firstOrNull { it.key == key }
 
     fun enabledModels(): List<ModelInfo> {
-        val s = _settings.value
         return _models.value.filter { model ->
             val hasAccount = _accounts.value.any { it.channel == model.channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }
-            hasAccount && (!s.whitelistOnly || model.enabled)
+            hasAccount && model.enabled
         }
     }
 
@@ -345,12 +352,6 @@ class AppRepository private constructor() {
         persistModels()
         val label = channel?.let { Channel.fromId(it)?.displayName } ?: "全部渠道"
         addOperationLog("/operations/models/invert", "反选模型 $label：${targets.size} 个", channel = channel.orEmpty())
-    }
-
-    fun setWhitelistOnly(enabled: Boolean) {
-        if (_settings.value.whitelistOnly == enabled) return
-        updateSettings { it.copy(whitelistOnly = enabled) }
-        addOperationLog("/operations/models/whitelist", if (enabled) "仅使用白名单模型：开启" else "仅使用白名单模型：关闭")
     }
 
     /** 返回最终生效的渠道模型数（兜底列表不会覆盖已有线上目录）。 */
@@ -428,34 +429,99 @@ class AppRepository private constructor() {
         return (1..7).map { alphabet[Random.nextInt(alphabet.length)] }.joinToString("")
     }
 
-    fun pickAccount(channel: String, sessionKey: String): Account? {
-        val candidates = _accounts.value.filter {
+    private fun normalizeStickyKey(channel: String, sessionKey: String): String? {
+        val clean = sessionKey.trim()
+        // 客户端未给会话标识时不粘到全局 "shared"：匿名请求按轮询/最少使用分摊到不同账号。
+        if (clean.isEmpty() || clean == "shared") return null
+        return "$channel|${sha256Hex(clean.take(256))}"
+    }
+
+    private fun cooldownActive(accountId: String, modelId: String?, now: Long): Boolean {
+        val accountUntil = accountCooldownUntil[accountId] ?: 0L
+        if (accountUntil > now) return true
+        if (!modelId.isNullOrBlank()) {
+            val modelUntil = modelCooldownUntil["$accountId|$modelId"] ?: 0L
+            if (modelUntil > now) return true
+        }
+        return false
+    }
+
+    private fun healthyCandidates(channel: String, modelId: String? = null): List<Account> {
+        val now = System.currentTimeMillis()
+        val base = _accounts.value.filter {
             it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
         }
+        // 冷却中的账号放到队尾而非直接丢弃：全部冷却时仍能降级重试，避免误报「无可用账号」。
+        val healthy = base.filter { !cooldownActive(it.id, modelId, now) }
+        return healthy + base.filter { cooldownActive(it.id, modelId, now) }
+    }
+
+    fun pickAccount(channel: String, sessionKey: String, modelId: String? = null): Account? {
+        val candidates = healthyCandidates(channel, modelId)
         if (candidates.isEmpty()) return null
         val s = _settings.value
         val now = System.currentTimeMillis()
-        // 粘滞表的 key 来自客户端传入的会话标识，长度与条目数都不可控。
-        // 截断 key 并限制条目数，避免高基数会话把进程内存吃光。
-        val stickyKey = "$channel|${sessionKey.take(STICKY_KEY_MAX_LENGTH)}"
-        if (s.stickyEnabled && sessionKey.isNotBlank()) {
+        val stickyKey = normalizeStickyKey(channel, sessionKey)
+        if (s.stickyEnabled && stickyKey != null) {
             evictSticky(now)
             val entry = sticky[stickyKey]
             if (entry != null) {
-                candidates.firstOrNull { it.id == entry.accountId }?.let { return it }
+                candidates.firstOrNull { it.id == entry.accountId && !cooldownActive(it.id, modelId, now) }?.let { return it }
             }
         }
         val selected = if (s.routingStrategy == "least_used") {
-            candidates.minWithOrNull(compareBy<Account> { it.useCount }.thenBy { it.lastUsedAt })
+            candidates.minWithOrNull(compareBy<Account> { cooldownActive(it.id, modelId, now) }
+                .thenBy { it.useCount }.thenBy { it.lastUsedAt })
         } else {
+            // 轮询优先在健康账号间轮转，避免冷号污染轮询序列。
+            val healthyOnly = candidates.filter { !cooldownActive(it.id, modelId, now) }.ifEmpty { candidates }
             val counter = roundRobin.getOrPut(channel) { AtomicInteger(0) }
-            candidates[Math.floorMod(counter.getAndIncrement(), candidates.size)]
+            healthyOnly[Math.floorMod(counter.getAndIncrement(), healthyOnly.size)]
         } ?: candidates.first()
-        if (s.stickyEnabled && sessionKey.isNotBlank()) {
+        if (s.stickyEnabled && stickyKey != null) {
             sticky[stickyKey] = StickyEntry(selected.id, now + s.stickyTtlMinutes * 60_000L)
             evictSticky(now)
         }
         return selected
+    }
+
+    /** 请求成功后提交真实服务的账号：后备账号成功时把会话粘性迁移到它并续期。 */
+    fun commitStickyAccount(channel: String, sessionKey: String, accountId: String) {
+        val stickyKey = normalizeStickyKey(channel, sessionKey) ?: return
+        if (!_settings.value.stickyEnabled) return
+        val now = System.currentTimeMillis()
+        sticky[stickyKey] = StickyEntry(accountId, now + _settings.value.stickyTtlMinutes * 60_000L)
+        evictSticky(now)
+    }
+
+    /** 账号发生故障时使其粘性绑定失效（避免坏号继续被选中）。 */
+    fun invalidateStickyAccount(accountId: String) {
+        sticky.entries.removeIf { it.value.accountId == accountId }
+    }
+
+    /** 为指定账号写入冷却（优先 Retry-After；按业务类型区分时长与模型粒度）。 */
+    fun coolDownAccount(
+        accountId: String,
+        modelId: String,
+        durationMs: Long,
+        modelScoped: Boolean = false,
+    ) {
+        val now = System.currentTimeMillis()
+        val until = now + durationMs.coerceIn(1_000L, 24 * 3600_000L)
+        if (modelScoped) {
+            val key = "$accountId|$modelId"
+            modelCooldownUntil[key] = maxOf(modelCooldownUntil[key] ?: 0L, until)
+            if (modelCooldownUntil.size > 512) {
+                modelCooldownUntil.entries.removeIf { it.value <= now }
+            }
+        } else {
+            accountCooldownUntil[accountId] = maxOf(accountCooldownUntil[accountId] ?: 0L, until)
+        }
+    }
+
+    fun clearCooldownsForAccount(accountId: String) {
+        accountCooldownUntil.remove(accountId)
+        modelCooldownUntil.keys.removeIf { it.startsWith("$accountId|") }
     }
 
     /**
@@ -473,12 +539,10 @@ class AppRepository private constructor() {
             .forEach { sticky.remove(it.key, it.value) }
     }
 
-    fun candidateAccounts(channel: String, sessionKey: String): List<Account> {
-        val candidates = _accounts.value.filter {
-            it.channel == channel && !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
-        }
+    fun candidateAccounts(channel: String, sessionKey: String, modelId: String? = null): List<Account> {
+        val candidates = healthyCandidates(channel, modelId)
         if (candidates.isEmpty()) return emptyList()
-        val first = pickAccount(channel, sessionKey)
+        val first = pickAccount(channel, sessionKey, modelId)
         return listOfNotNull(first) + candidates.filter { it.id != first?.id }
     }
 
@@ -496,6 +560,7 @@ class AppRepository private constructor() {
         updateAccount(accountId) { account ->
             if (account.accessToken == accessToken) account.copy(needsRelogin = true) else account
         }
+        invalidateStickyAccount(accountId)
     }
 
     suspend fun ensureFreshToken(account: Account): Account? {
@@ -510,6 +575,7 @@ class AppRepository private constructor() {
             if (latest.expiresAt == 0L || latest.expiresAt > now2 + 60_000L) return@withLock latest
             if (latest.refreshToken.isBlank()) {
                 updateAccount(id) { it.copy(needsRelogin = true) }
+                invalidateStickyAccount(id)
                 return@withLock null
             }
             try {
@@ -520,8 +586,14 @@ class AppRepository private constructor() {
                 throw e
             } catch (e: Throwable) {
                 Log.w(TAG, "refresh failed: ${e.message}")
+                // 确认 refresh_token 被拒（401/403）或本机无 refresh_token 才标重登；
+                // 瞬时网络失败不标死，由调用方切到下一个候选账号。
                 if (isCredentialFailure(e)) {
                     updateAccount(id) { if (it.accessToken == latest.accessToken) it.copy(needsRelogin = true) else it }
+                    invalidateStickyAccount(id)
+                } else {
+                    // 临时刷新失败：短冷却 30s，防止下一轮又选它撞刷新。
+                    coolDownAccount(id, "", 30_000L)
                 }
                 null
             }
@@ -1160,6 +1232,8 @@ class AppRepository private constructor() {
                 _gatewayError.value = ""
                 sticky.clear()
                 roundRobin.clear()
+                accountCooldownUntil.clear()
+                modelCooldownUntil.clear()
                 _settings.value = reset
                 check(prefs.edit().clear().putString(KEY_SETTINGS, reset.toJson().toString()).commit()) {
                     "无法清除本地设置"
@@ -1184,8 +1258,6 @@ class AppRepository private constructor() {
         private const val LOCK_STRIPES = 64
         /** 粘滞表条目上限：超过就淘汰最早的。 */
         private const val STICKY_MAX_ENTRIES = 512
-        /** 粘滞 key 的会话标识最长保留长度，防止超长 key 占用内存。 */
-        private const val STICKY_KEY_MAX_LENGTH = 128
         const val FALLBACK_NOTE = "内置兜底"
 
         val instance: AppRepository by lazy { AppRepository() }

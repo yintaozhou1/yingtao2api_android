@@ -10,11 +10,12 @@ enum class Channel(
     val id: String,
     val displayName: String,
     val accentHex: String,
+    val iconName: String,
 ) {
-    WORKBUDDY_CN("buddy", "WorkBuddy 国内版", "#2B6CFF"),
-    WORKBUDDY_INTL("workbuddy", "WorkBuddy 国际版", "#0A84FF"),
-    TRAE("trae", "TRAE", "#7C4DFF"),
-    RACCOON("raccoon", "Raccoon 商汤", "#E86A33");
+    WORKBUDDY_CN("buddy", "WorkBuddy 国内版", "#2B6CFF", "briefcase.fill"),
+    WORKBUDDY_INTL("workbuddy", "WorkBuddy 国际版", "#00A6A6", "globe"),
+    TRAE("trae", "TRAE", "#7C4DFF", "terminal.fill"),
+    RACCOON("raccoon", "Raccoon 商汤", "#E86A33", "pawprint.fill");
 
     companion object {
         fun fromId(id: String): Channel? = entries.firstOrNull { it.id == id }
@@ -257,11 +258,12 @@ data class AppSettings(
     val routingStrategy: String = "round_robin",
     val stickyEnabled: Boolean = true,
     val stickyTtlMinutes: Int = 30,
-    val responseCacheEnabled: Boolean = false,
+    val responseCacheEnabled: Boolean = true,
     val responseCacheTtlSeconds: Int = 300,
     val responseCacheMaxEntries: Int = 64,
     val requestTimeoutSeconds: Int = 120,
-    val maxRetries: Int = 3,
+    /** 单次请求最多尝试的候选账号数（含首次），默认 6，保证多账号池能切到健康号。 */
+    val maxRetries: Int = 6,
     val floatingWindowEnabled: Boolean = false,
     val whitelistOnly: Boolean = true,
     val fallbackModelsEnabled: Boolean = true,
@@ -301,13 +303,13 @@ data class AppSettings(
             routingStrategy = obj.optString("routingStrategy", "round_robin"),
             stickyEnabled = obj.optBoolean("stickyEnabled", true),
             stickyTtlMinutes = obj.optInt("stickyTtlMinutes", 30).coerceIn(1, 1440),
-            responseCacheEnabled = obj.optBoolean("responseCacheEnabled", false),
+            responseCacheEnabled = obj.optBoolean("responseCacheEnabled", true),
             responseCacheTtlSeconds = obj.optInt("responseCacheTtlSeconds", 300).coerceIn(5, 86400),
             responseCacheMaxEntries = obj.optInt("responseCacheMaxEntries", 64).coerceIn(1, 512),
             requestTimeoutSeconds = obj.optInt("requestTimeoutSeconds", 120).coerceIn(10, 600),
-            maxRetries = obj.optInt("maxRetries", 3).coerceIn(0, 6),
+            maxRetries = obj.optInt("maxRetries", 6).coerceIn(1, 12),
             floatingWindowEnabled = obj.optBoolean("floatingWindowEnabled", false),
-            whitelistOnly = obj.optBoolean("whitelistOnly", true),
+            whitelistOnly = true,
             fallbackModelsEnabled = obj.optBoolean("fallbackModelsEnabled", true),
         )
     }
@@ -502,7 +504,8 @@ data class ChatRequest(
     val topP: Double? = null,
     val stop: List<String> = emptyList(),
     val reasoningEffort: String? = null,
-    val sessionKey: String = "shared",
+    /** 路由会话标识；空串表示客户端未提供，不做粘性绑定。 */
+    val sessionKey: String = "",
     val promptCacheKey: String? = null,
 )
 
@@ -546,6 +549,7 @@ data class ChatResult(
     val usage: TokenUsage = TokenUsage(),
     val error: String = "",
     val statusCode: Int = 200,
+    val retryAfterMs: Long? = null,
     val ttftMs: Long = 0L,
     val durationMs: Long = 0L,
     val channel: String = "",

@@ -51,8 +51,8 @@ fun HomeScreen(
         accounts.filter { !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }
             .mapTo(mutableSetOf()) { it.channel }
     }
-    val enabledModels = remember(models, activeChannels, settings.whitelistOnly) {
-        models.count { it.channel in activeChannels && (!settings.whitelistOnly || it.enabled) }
+    val enabledModels = remember(models, activeChannels) {
+        models.count { it.channel in activeChannels && it.enabled }
     }
     val activeAccounts = remember(accounts) { accounts.count { !it.needsRelogin && !it.disabled } }
     val palette = LocalCherryPalette.current
@@ -167,32 +167,6 @@ fun HomeScreen(
                                 { CopyButton(onClick = { onCopy("本地密钥", settings.localKey, true) }) }
                             } else null,
                         )
-                        GlasmioListRow(
-                            title = "Chat Completions",
-                            subtitle = "$baseUrl/chat/completions",
-                            systemName = "bubble.left.and.text.bubble.right",
-                        )
-                        GlasmioListRow(
-                            title = "Responses",
-                            subtitle = "$baseUrl/responses",
-                            systemName = "text.bubble",
-                        )
-                    }
-                    GlasmioButton(
-                        onClick = {
-                            val text = buildString {
-                                append("Base URL: ").append(baseUrl).append('\n')
-                                append("API Key: ").append(if (settings.keyEnabled) settings.localKey else "未启用")
-                            }
-                            onCopy("接入信息", text, true)
-                        },
-                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
-                        emphasis = GlassEmphasis.Regular,
-                        size = GlasmioButtonSize.Medium,
-                    ) {
-                        SfIcon("doc.on.doc", contentDescription = null, size = 16.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text("复制 Base URL + Key")
                     }
                 }
             }

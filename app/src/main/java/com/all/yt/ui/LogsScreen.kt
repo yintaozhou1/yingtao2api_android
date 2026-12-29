@@ -5,16 +5,21 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.all.yt.data.Account
 import com.all.yt.data.GatewayLog
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
+import java.util.Locale
 
 @Composable
 fun LogsScreen(
@@ -24,6 +29,7 @@ fun LogsScreen(
     onScrollState: (LazyListState) -> Unit,
     navScrollConnection: NestedScrollConnection?,
     logs: List<GatewayLog>,
+    accounts: List<Account> = emptyList(),
     loggingEnabled: Boolean,
     retentionDays: Int,
     onToggleLogging: (Boolean) -> Unit,
@@ -32,9 +38,9 @@ fun LogsScreen(
 ) {
     var typeFilter by remember { mutableStateOf("all") }
     var channelFilter by remember { mutableStateOf("all") }
-    var selectedLog by remember { mutableStateOf<GatewayLog?>(null) }
     var clearConfirm by remember { mutableStateOf(false) }
 
+    val accountsById = remember(accounts) { accounts.associateBy { it.id } }
     val filtered = remember(logs, typeFilter, channelFilter) {
         logs.filter { log ->
             val typeOk = when (typeFilter) {
@@ -168,127 +174,8 @@ fun LogsScreen(
         } else {
             val shown = filtered.take(200)
             items(shown, key = { it.id }) { log ->
-                val isCallKind = log.kind == "call" || log.kind == "error"
-                GlasmioCard(Modifier.fillMaxWidth(), onClick = { selectedLog = log }) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    ) {
-                        SfIcon(
-                            systemName = if (log.ok) "checkmark.circle" else "exclamationmark.triangle",
-                            contentDescription = null,
-                            size = 20.dp,
-                            tint = if (log.ok) androidx.compose.ui.graphics.Color(0xFF34C759) else GlasmioTheme.colors.destructive,
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = if (isCallKind) "${log.endpoint.ifBlank { "—" }} · ${log.model.ifBlank { "—" }}" else log.message.ifBlank { log.endpoint.ifBlank { "—" } },
-                                style = IosTypography.subheadline,
-                                fontWeight = FontWeight.Medium,
-                                color = GlasmioTheme.colors.content,
-                                maxLines = if (isCallKind) 1 else 2,
-                            )
-                            Text(
-                                text = if (isCallKind) {
-                                    "${formatTime(log.timestamp)} · ${channelLabel(log.channel)} · ${formatMs(log.durationMs)} · TTFT ${formatMs(log.ttftMs)}"
-                                } else {
-                                    "${formatTime(log.timestamp)} · ${kindLabel(log.kind)} · ${channelLabel(log.channel)}"
-                                },
-                                style = IosTypography.caption1,
-                                color = GlasmioTheme.colors.secondaryContent,
-                                maxLines = 1,
-                            )
-                            if (isCallKind && log.message.isNotBlank()) {
-                                Text(
-                                    text = log.message,
-                                    style = IosTypography.caption1,
-                                    color = GlasmioTheme.colors.secondaryContent,
-                                    maxLines = 2,
-                                )
-                            }
-                            if (!log.ok && log.error.isNotBlank()) {
-                                Text(
-                                    text = log.error,
-                                    style = IosTypography.caption1,
-                                    color = GlasmioTheme.colors.destructive,
-                                    maxLines = 2,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = when {
-                                log.statusCode > 0 -> log.statusCode.toString()
-                                isCallKind -> "—"
-                                log.ok -> "正常"
-                                else -> "失败"
-                            },
-                            style = IosTypography.subheadline,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (log.ok) GlasmioTheme.colors.secondaryContent else GlasmioTheme.colors.destructive,
-                        )
-                    }
-                }
+                LogEntryCard(log = log, account = accountsById[log.accountId])
             }
-        }
-    }
-
-    selectedLog?.let { log ->
-        val isCallKind = log.kind == "call" || log.kind == "error"
-        GlasmioBottomSheet(
-            onDismissRequest = { selectedLog = null },
-            title = when (log.kind) {
-                "call", "error" -> "调用详情"
-                "operation" -> "操作详情"
-                "system" -> "系统详情"
-                else -> "日志详情"
-            },
-        ) {
-            GlasmioGroupedList {
-                GlasmioListRow(title = "时间", detail = formatTime(log.timestamp), systemName = "clock", showTopSeparator = false)
-                GlasmioListRow(title = "类型", detail = kindLabel(log.kind), systemName = "tag")
-                GlasmioListRow(title = "端点", detail = log.endpoint.ifBlank { "—" }, systemName = "network")
-                GlasmioListRow(title = "渠道", detail = channelLabel(log.channel), systemName = "square.stack")
-                if (isCallKind) {
-                    GlasmioListRow(title = "模型", detail = log.model.ifBlank { "—" }, systemName = "cube")
-                    GlasmioListRow(title = "账号", detail = log.accountId.ifBlank { "—" }, systemName = "person.fill")
-                } else if (log.accountId.isNotBlank()) {
-                    GlasmioListRow(title = "账号", detail = log.accountId, systemName = "person.fill")
-                }
-                GlasmioListRow(
-                    title = "状态",
-                    detail = when {
-                        log.ok -> if (log.statusCode > 0) "成功 (${log.statusCode})" else "成功"
-                        else -> if (log.statusCode > 0) "失败 (${log.statusCode})" else "失败"
-                    },
-                    systemName = if (log.ok) "checkmark.circle" else "exclamationmark.triangle",
-                )
-                if (log.message.isNotBlank()) GlasmioListRow(title = "消息", detail = log.message, systemName = "info.circle")
-                if (log.error.isNotBlank()) GlasmioListRow(title = "错误", detail = log.error, systemName = "exclamationmark.triangle")
-                if (log.durationMs > 0) GlasmioListRow(title = "总耗时", detail = formatMs(log.durationMs), systemName = "timer")
-                if (isCallKind) {
-                    GlasmioListRow(title = "首字延迟", detail = formatMs(log.ttftMs), systemName = "bolt")
-                    GlasmioListRow(title = "TPS", detail = if (log.tps > 0) String.format("%.1f tok/s", log.tps) else "—", systemName = "speedometer")
-                    GlasmioListRow(title = "输入 Token", detail = log.promptTokens.toString(), systemName = "arrow.down")
-                    GlasmioListRow(title = "输出 Token", detail = log.completionTokens.toString(), systemName = "arrow.up")
-                    GlasmioListRow(title = "缓存 Token", detail = if (log.cacheUnknown) "未知" else log.cachedTokens.toString(), systemName = "archivebox")
-                    GlasmioListRow(title = "缓存写入", detail = if (log.cacheUnknown) "未知" else log.cacheWriteTokens.toString(), systemName = "archivebox.fill")
-                    GlasmioListRow(title = "推理 Token", detail = log.reasoningTokens.toString(), systemName = "brain")
-                    GlasmioListRow(
-                        title = "缓存命中率",
-                        detail = when {
-                            log.cacheUnknown -> "未知"
-                            log.promptTokens > 0 -> formatPercent(log.cacheHitRate)
-                            else -> "—"
-                        },
-                        systemName = "percent",
-                    )
-                    GlasmioListRow(title = "流式", detail = if (log.stream) "是" else "否", systemName = "waveform")
-                    GlasmioListRow(title = "本地缓存命中", detail = if (log.cacheHit) "是" else "否", systemName = "internaldrive")
-                }
-            }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -312,6 +199,195 @@ fun LogsScreen(
     }
 }
 
+@Composable
+private fun LogEntryCard(log: GatewayLog, account: Account?) {
+    val colors = GlasmioTheme.colors
+    val palette = LocalCherryPalette.current
+    val isCallKind = log.kind == "call" || log.kind == "error"
+    val statusColor = if (log.ok) palette.green else colors.destructive
+    val statusText = when {
+        log.statusCode > 0 && log.ok -> "HTTP ${log.statusCode} 成功"
+        log.statusCode > 0 -> "HTTP ${log.statusCode} 失败"
+        log.ok -> "成功"
+        else -> "失败"
+    }
+
+    GlasmioCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            if (isCallKind) {
+                // 标题：调用的网关（渠道）+ 使用的账号 ID + 响应状态。
+                // 账号 ID 优先取上游 UID，取不到回退到日志记录的 accountId。
+                val gatewayName = gatewayTitle(log)
+                val accountIdText = account?.userId?.takeIf { it.isNotBlank() }
+                    ?: log.accountId.ifBlank { "—" }
+                Text(
+                    text = "$gatewayName · 账号 $accountIdText · $statusText",
+                    style = IosTypography.subheadline,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val endpointLabel = log.endpoint.ifBlank { if (log.stream) "/v1/chat/completions" else "—" }
+                Text(
+                    text = "$endpointLabel · ${log.model.ifBlank { "—" }} · ${formatTime(log.timestamp)}${if (log.stream) " · 流式" else ""}",
+                    style = IosTypography.caption1,
+                    color = colors.secondaryContent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                Spacer(Modifier.height(12.dp))
+                LogMetricsGrid(log = log)
+                if (log.message.isNotBlank()) {
+                    Text(
+                        text = log.message,
+                        style = IosTypography.caption1,
+                        color = colors.secondaryContent,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
+                if (log.error.isNotBlank()) {
+                    Text(
+                        text = log.error,
+                        style = IosTypography.caption1,
+                        color = colors.destructive,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    SfIcon(
+                        systemName = if (log.ok) "checkmark.circle" else "exclamationmark.triangle",
+                        contentDescription = null,
+                        size = 20.dp,
+                        tint = statusColor,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = log.message.ifBlank { log.endpoint.ifBlank { kindLabel(log.kind) } },
+                            style = IosTypography.subheadline,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.content,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${formatTime(log.timestamp)} · ${kindLabel(log.kind)} · ${channelLabel(log.channel)} · $statusText",
+                            style = IosTypography.caption1,
+                            color = colors.secondaryContent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        if (log.error.isNotBlank()) {
+                            Text(
+                                text = log.error,
+                                style = IosTypography.caption1,
+                                color = colors.destructive,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 调用指标直接平铺在卡片里，固定 2 列 × 3 行：
+ * 窄屏、大字体与 RTL 下都不需要横向滚动，也不会和右侧状态挤在一起。
+ */
+@Composable
+private fun LogMetricsGrid(log: GatewayLog) {
+    val palette = LocalCherryPalette.current
+    val secondary = GlasmioTheme.colors.secondaryContent
+
+    val hasTtft = log.ttftMs > 0L
+    val ttftColor = when {
+        !hasTtft -> secondary
+        log.ttftMs <= 3_000L -> palette.green
+        log.ttftMs <= 6_000L -> palette.yellow
+        else -> GlasmioTheme.colors.destructive
+    }
+
+    val hasCacheRate = !log.cacheUnknown && log.promptTokens > 0
+    // 用整数交叉相乘判定阈值，避免 19/20 之类比例在浮点乘 100 后出现 94.999… 误判。
+    val cachedLong = log.cachedTokens.toLong()
+    val promptLong = log.promptTokens.toLong()
+    val cacheColor = when {
+        !hasCacheRate -> secondary
+        cachedLong * 100L >= promptLong * 95L -> palette.green
+        cachedLong * 100L >= promptLong * 85L -> palette.yellow
+        else -> GlasmioTheme.colors.destructive
+    }
+
+    val cacheRateText = when {
+        log.cacheUnknown -> "未知"
+        log.promptTokens > 0 -> formatPercent(log.cacheHitRate)
+        else -> "—"
+    }
+
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            LogMetricCell("首字延迟", if (hasTtft) formatMs(log.ttftMs) else "—", ttftColor, Modifier.weight(1f))
+            LogMetricCell("缓存命中率", cacheRateText, cacheColor, Modifier.weight(1f))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            LogMetricCell("输入 Token", log.promptTokens.toString(), GlasmioTheme.colors.content, Modifier.weight(1f))
+            LogMetricCell("输出 Token", log.completionTokens.toString(), GlasmioTheme.colors.content, Modifier.weight(1f))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            LogMetricCell("总耗时", formatMs(log.durationMs), GlasmioTheme.colors.content, Modifier.weight(1f))
+            LogMetricCell(
+                "TPS",
+                if (log.tps > 0.0) String.format(Locale.US, "%.1f tok/s", log.tps) else "—",
+                GlasmioTheme.colors.content,
+                Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LogMetricCell(label: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(
+            text = label,
+            style = IosTypography.caption1,
+            color = GlasmioTheme.colors.secondaryContent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = value,
+            style = IosTypography.subheadline.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+}
+
+private fun gatewayTitle(log: GatewayLog): String {
+    if (log.channel.isNotBlank()) return channelLabel(log.channel)
+    return when (log.endpoint) {
+        "/v1/chat/completions" -> "Chat Completions"
+        "/v1/responses" -> "Responses"
+        else -> log.endpoint.ifBlank { "未知网关" }
+    }
+}
+
 private fun kindLabel(kind: String): String = when (kind) {
     "call" -> "调用"
     "error" -> "错误"
@@ -321,10 +397,10 @@ private fun kindLabel(kind: String): String = when (kind) {
 }
 
 private fun channelLabel(channel: String): String = when (channel) {
-    "buddy" -> "WB 国内"
-    "workbuddy" -> "WB 国际"
+    "buddy" -> "WorkBuddy 国内版"
+    "workbuddy" -> "WorkBuddy 国际版"
     "trae" -> "TRAE"
-    "raccoon" -> "商汤"
-    "" -> "—"
+    "raccoon" -> "Raccoon 商汤"
+    "" -> "网关"
     else -> channel
 }

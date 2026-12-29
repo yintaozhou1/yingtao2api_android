@@ -617,7 +617,6 @@ private fun CherryRoot() {
                         )
                     }
                     "models" -> {
-                        val settings by repo.settings.collectAsState()
                         val accounts by repo.accounts.collectAsState()
                         val models by repo.models.collectAsState()
                         ModelsScreen(
@@ -628,8 +627,6 @@ private fun CherryRoot() {
                             navScrollConnection = navScroll.nestedScrollConnection,
                             accounts = accounts,
                             models = models,
-                            whitelistOnly = settings.whitelistOnly,
-                            onToggleWhitelist = { value -> repo.setWhitelistOnly(value) },
                             onSetModelEnabled = { modelKey, enabled -> repo.setModelEnabled(modelKey, enabled) },
                             onSelectAll = { channel, enabled -> repo.setAllModelsEnabled(channel, enabled) },
                             onInvert = { channel -> repo.invertModels(channel) },
@@ -646,6 +643,7 @@ private fun CherryRoot() {
                     "logs" -> {
                         val settings by repo.settings.collectAsState()
                         val logs by repo.logs.collectAsState()
+                        val accounts by repo.accounts.collectAsState()
                         LogsScreen(
                             entryKey = key,
                             padding = currentPadding.value,
@@ -653,6 +651,7 @@ private fun CherryRoot() {
                             onScrollState = onScrollState,
                             navScrollConnection = navScroll.nestedScrollConnection,
                             logs = logs,
+                            accounts = accounts,
                             loggingEnabled = settings.loggingEnabled,
                             retentionDays = settings.logRetentionDays,
                             onToggleLogging = { value -> repo.updateSettings { it.copy(loggingEnabled = value) } },
