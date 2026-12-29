@@ -307,7 +307,10 @@ internal fun ModelsScreen(
 }
 
 private fun ModelProbeResult.detailText(): String = when (this) {
-    is ModelProbeResult.Success -> "${if (reasoningFirst) "首推理 Token" else "首文本 Token"}：$elapsedMs ms"
+    is ModelProbeResult.Success -> {
+        val base = "${if (reasoningFirst) "首推理 Token" else "首文本 Token"}：$elapsedMs ms"
+        if (switchedAccountCount > 0) "$base · 已换健康号" else base
+    }
     is ModelProbeResult.Failure -> message
 }
 

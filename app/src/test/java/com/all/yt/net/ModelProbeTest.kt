@@ -76,4 +76,22 @@ class ModelProbeTest {
             assertSame(cancelled, e)
         }
     }
+
+    @Test
+    fun quotaZeroAndRateLimitAreAccountScopedSoProbeSwitchesAccount() {
+        assertEquals(ProbeFailureKind.QuotaOrRateLimit, classifyProbeStatus(402, "Payment Required"))
+        assertEquals(ProbeFailureKind.QuotaOrRateLimit, classifyProbeStatus(429, "Too Many Requests"))
+        assertEquals(ProbeFailureKind.QuotaOrRateLimit, classifyProbeStatus(200, "积分不足，请充值"))
+        assertEquals(ProbeFailureKind.QuotaOrRateLimit, classifyProbeStatus(403, "insufficient credits remaining"))
+        assertEquals(ProbeFailureKind.Credential, classifyProbeStatus(401, "token expired"))
+        assertEquals(ProbeFailureKind.TransientOrAccountBlocked, classifyProbeStatus(502, "Bad Gateway"))
+    }
+
+    @Test
+    fun modelOrContentPolicyErrorsDoNotRotateHealthyAccounts() {
+        assertEquals(ProbeFailureKind.ModelOrRequest, classifyProbeStatus(400, "model not found or unsupported"))
+        assertEquals(ProbeFailureKind.ModelOrRequest, classifyProbeStatus(404, "Model Not Found"))
+        assertEquals(ProbeFailureKind.ModelOrRequest, classifyProbeStatus(422, "invalid max_tokens"))
+        assertEquals(ProbeFailureKind.ModelOrRequest, classifyProbeStatus(403, "11140 request illegal 安全审核"))
+    }
 }
