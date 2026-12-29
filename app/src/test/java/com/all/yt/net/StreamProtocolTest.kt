@@ -69,4 +69,23 @@ class StreamProtocolTest {
         val conflict = TraeUsage.parse(JSONObject("""{"prompt_tokens":1.5,"input_tokens":10,"output_tokens":2}"""))!!
         assertEquals(12, conflict.totalTokens)
     }
+
+    @Test
+    fun http200BusinessErrorIsClassifiedInsteadOfIgnored() {
+        val acc = OpenAiSseAccumulator()
+        acc.feed("""{"code":6004,"message":"频率限制，请稍后再试"}""")
+        val failed = acc.result(0L, "buddy", "m", "a1")
+        assertFalse(failed.ok)
+        assertEquals(429, failed.statusCode)
+
+        val auth = OpenAiSseAccumulator()
+        auth.feed("""{"error":{"code":"401","message":"invalid token"}}""")
+        assertEquals(401, auth.result(0L, "buddy", "m", "a1").statusCode)
+    }
+
+    @Test
+    fun retryAfterAndErrorMessageParsing() {
+        assertEquals(5_000L, parseRetryAfterMs("5"))
+        assertEquals("code=6004 请求过快", Http.extractErrorMessage("""{"code":6004,"message":"请求过快"}"""))
+    }
 }

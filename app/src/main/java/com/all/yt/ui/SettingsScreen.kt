@@ -276,7 +276,7 @@ fun SettingsScreen(
                             )
                             GlasmioListRow(
                                 title = "本地响应缓存",
-                                subtitle = "对完全相同的非流式请求复用上游结果",
+                                subtitle = "默认开启；对完全相同的非流式 Chat 请求复用上游结果",
                                 systemName = "archivebox",
                                 trailing = { GlasmioSwitch(checked = settings.responseCacheEnabled, onCheckedChange = { v -> onUpdate { it.copy(responseCacheEnabled = v) } }) },
                             )
@@ -329,17 +329,17 @@ fun SettingsScreen(
                                 },
                             )
                             GlasmioListRow(
-                                title = "最大重试次数",
-                                subtitle = "按账号池轮换；最多尝试次数（含首次），默认 3 次，已输出流式内容后不重试",
+                                title = "单次最大尝试账号数",
+                                subtitle = "按健康账号池轮换；最多尝试账号数（含首次），默认 6 个，已输出流式内容后不重放",
                                 systemName = "arrow.clockwise",
                                 trailing = {
                                     val options = remember(settings.maxRetries) {
-                                        (listOf(1, 2, 3, 4, 5, 6) + settings.maxRetries).distinct().sorted()
+                                        (listOf(1, 2, 3, 4, 6, 8, 12) + settings.maxRetries).distinct().sorted()
                                     }
                                     GlasmioPopUpButton(
                                         selected = settings.maxRetries,
                                         items = options,
-                                        onSelected = { v -> onUpdate { it.copy(maxRetries = v.coerceIn(0, 6)) } },
+                                        onSelected = { v -> onUpdate { it.copy(maxRetries = v.coerceIn(1, 12)) } },
                                         label = { v -> "$v 次" },
                                     )
                                 },

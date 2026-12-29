@@ -885,11 +885,12 @@ object TraeApi {
         request: ChatRequest,
         timeoutMs: Int = 120_000,
         onDelta: (ChatDelta) -> Unit,
+        idleTimeoutMs: Int = timeoutMs,
     ): ChatResult {
         // 2026-12-23 起 llm_utils_chat 被端点级 403 access_rejected 拒绝；优先走官方 3.4.44 的 v5 通道。
-        val v5 = TraeV5.chat(account, model, request, timeoutMs, onDelta)
+        val v5 = TraeV5.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
         if (v5 != null) return v5
-        return chatLegacy(account, model, request, timeoutMs, onDelta)
+        return chatLegacy(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
     }
 
     private suspend fun chatLegacy(
@@ -898,6 +899,7 @@ object TraeApi {
         request: ChatRequest,
         timeoutMs: Int = 120_000,
         onDelta: (ChatDelta) -> Unit,
+        idleTimeoutMs: Int = timeoutMs,
     ): ChatResult {
         val started = System.currentTimeMillis()
         val body = buildChatBody(model, request)
@@ -907,6 +909,7 @@ object TraeApi {
         var usage = TokenUsage()
         var finishReason = "stop"
         var errorMessage: String? = null
+        var errorCode = ""
         var firstDeltaAt = 0L
         var sawEvent = false
         var sawDone = false
@@ -918,66 +921,80 @@ object TraeApi {
             15_000,
             readTimeoutMs = timeoutMs,
         ) { connection ->
-            Http.readLines(connection) { line ->
-                when {
-                    line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
-                    line.startsWith("data:") -> {
-                        val data = line.removePrefix("data:").trim()
-                        if (data.isNotEmpty()) {
-                            sawEvent = true
-                            val obj = runCatching { JSONObject(data) }.getOrNull()
-                            if (obj != null) {
-                                when (currentEvent) {
-                                    "output" -> {
-                                        val response = obj.optString("response", "")
-                                        val reasoningContent = obj.optString("reasoning_content", "")
-                                        if (response.isNotEmpty()) {
-                                            if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
-                                            text.append(response)
-                                            onDelta(ChatDelta(content = response))
-                                        }
-                                        if (reasoningContent.isNotEmpty()) {
-                                            if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
-                                            reasoning.append(reasoningContent)
-                                            onDelta(ChatDelta(reasoning = reasoningContent))
-                                        }
-                                        obj.optJSONArray("tool_calls")?.let { calls ->
-                                            for (i in 0 until calls.length()) {
-                                                val call = calls.optJSONObject(i) ?: continue
-                                                val index = call.optInt("index", i)
-                                                val acc = toolBuilders.getOrPut(index) { ToolAccumulator() }
-                                                val id = call.optString("id")
-                                                if (id.isNotEmpty()) acc.id = id
-                                                val fn = call.optJSONObject("function") ?: call.optJSONObject("function_call")
-                                                val name = fn?.optString("name").orEmpty()
-                                                if (name.isNotEmpty()) acc.name = name
-                                                val args = fn?.optString("arguments").orEmpty()
-                                                if (args.isNotEmpty()) {
-                                                    if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
-                                                    acc.arguments.append(args)
+            val watchdog = Http.IdleWatchdog(idleTimeoutMs.coerceAtLeast(10_000L)) {
+                runCatching { connection.disconnect() }
+            }
+            try {
+                watchdog.start()
+                Http.readLines(watchdog.wrap(connection.inputStream)) { line ->
+                    when {
+                        line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
+                        line.startsWith("data:") -> {
+                            val data = line.removePrefix("data:").trim()
+                            if (data.isNotEmpty()) {
+                                sawEvent = true
+                                val obj = runCatching { JSONObject(data) }.getOrNull()
+                                if (obj != null) {
+                                    when (currentEvent) {
+                                        "output" -> {
+                                            val response = obj.optString("response", "")
+                                            val reasoningContent = obj.optString("reasoning_content", "")
+                                            if (response.isNotEmpty()) {
+                                                if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
+                                                text.append(response)
+                                                onDelta(ChatDelta(content = response))
+                                            }
+                                            if (reasoningContent.isNotEmpty()) {
+                                                if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
+                                                reasoning.append(reasoningContent)
+                                                onDelta(ChatDelta(reasoning = reasoningContent))
+                                            }
+                                            obj.optJSONArray("tool_calls")?.let { calls ->
+                                                for (i in 0 until calls.length()) {
+                                                    val call = calls.optJSONObject(i) ?: continue
+                                                    val index = call.optInt("index", i)
+                                                    val acc = toolBuilders.getOrPut(index) { ToolAccumulator() }
+                                                    val id = call.optString("id")
+                                                    if (id.isNotEmpty()) acc.id = id
+                                                    val fn = call.optJSONObject("function") ?: call.optJSONObject("function_call")
+                                                    val name = fn?.optString("name").orEmpty()
+                                                    if (name.isNotEmpty()) acc.name = name
+                                                    val args = fn?.optString("arguments").orEmpty()
+                                                    if (args.isNotEmpty()) {
+                                                        if (firstDeltaAt == 0L) firstDeltaAt = System.currentTimeMillis()
+                                                        acc.arguments.append(args)
+                                                    }
+                                                    onDelta(ChatDelta(toolCallIndex = index, toolCallId = id, toolCallName = name, toolArgumentsDelta = args))
                                                 }
-                                                onDelta(ChatDelta(toolCallIndex = index, toolCallId = id, toolCallName = name, toolArgumentsDelta = args))
                                             }
                                         }
-                                    }
-                                    "token_usage" -> {
-                                        TraeUsage.parse(obj)?.let { usage = it }
-                                    }
-                                    "done" -> {
-                                        sawDone = true
-                                        finishReason = obj.optString("finish_reason", "stop").ifBlank { "stop" }
-                                    }
-                                    "error" -> {
-                                        val code = obj.optInt("code", 0)
-                                        val message = obj.optString("message").ifBlank { "TRAE 上游错误 code=$code" }
-                                        errorMessage = message
+                                        "token_usage" -> {
+                                            TraeUsage.parse(obj)?.let { usage = it }
+                                        }
+                                        "done" -> {
+                                            sawDone = true
+                                            finishReason = obj.optString("finish_reason", "stop").ifBlank { "stop" }
+                                        }
+                                        "error" -> {
+                                            val code = obj.optInt("code", 0)
+                                            val message = obj.optString("message").ifBlank { "TRAE 上游错误 code=$code" }
+                                            errorCode = code.takeIf { it != 0 }?.toString().orEmpty()
+                                            errorMessage = message
+                                        }
                                     }
                                 }
                             }
+                            currentEvent = ""
                         }
-                        currentEvent = ""
                     }
+                    // 收到 done 或 error 立即停读，不再等上游关闭 TCP。
+                    !sawDone && errorMessage == null
                 }
+                if (watchdog.timedOut && !sawDone && errorMessage == null) {
+                    throw java.net.SocketTimeoutException("TRAE SSE 空闲超过 ${idleTimeoutMs / 1000}s 未产出新数据")
+                }
+            } finally {
+                watchdog.cancel()
             }
         }
         val calls = toolBuilders.toSortedMap().map { (_, acc) ->
@@ -990,6 +1007,9 @@ object TraeApi {
         val now = System.currentTimeMillis()
         if (!sawEvent && errorMessage == null) errorMessage = "TRAE 上游返回空事件流"
         if (errorMessage == null && !sawDone) errorMessage = "TRAE 上游事件流提前结束"
+        val outStatus = if (errorMessage == null) 200 else {
+            OpenAiSseAccumulator.classifyUpstreamFailure(errorCode.ifBlank { null }, errorMessage.orEmpty(), 502)
+        }
         return ChatResult(
             ok = errorMessage == null,
             text = text.toString(),
@@ -998,7 +1018,7 @@ object TraeApi {
             finishReason = if (calls.isNotEmpty() && finishReason == "stop") "tool_calls" else finishReason,
             usage = usage,
             error = errorMessage.orEmpty(),
-            statusCode = if (errorMessage == null) 200 else 502,
+            statusCode = outStatus,
             ttftMs = if (firstDeltaAt > 0) firstDeltaAt - started else 0L,
             durationMs = now - started,
             channel = account.channel,

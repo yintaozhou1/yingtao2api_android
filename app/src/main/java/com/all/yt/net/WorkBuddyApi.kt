@@ -305,23 +305,50 @@ object WorkBuddyApi {
         request: ChatRequest,
         timeoutMs: Int = 120_000,
         onDelta: (ChatDelta) -> Unit,
+        idleTimeoutMs: Int = timeoutMs,
     ): ChatResult {
         val p = product(account.channel) ?: error("不支持的 WorkBuddy 渠道")
         val started = System.currentTimeMillis()
-        val headers = chatHeaders(account, model.modelId)
+        val conversationSeed = (request.promptCacheKey ?: request.sessionKey).trim()
+        val headers = chatHeaders(account, model.modelId, conversationSeed)
         val body = buildChatBody(model, request, p)
         val accumulator = OpenAiSseAccumulator(onDelta)
-        Http.withSse(
-            "${p.endpoint}$CHAT_PATH",
-            headers,
-            body.toString(),
-            15_000,
-            readTimeoutMs = timeoutMs,
-        ) { connection ->
-            SseReader.read(connection) { frame ->
-                accumulator.feed(frame)
-                !accumulator.isTerminal
+        try {
+            Http.withSse(
+                "${p.endpoint}$CHAT_PATH",
+                headers,
+                body.toString(),
+                15_000,
+                readTimeoutMs = timeoutMs,
+            ) { connection ->
+                // 按 socket 字节到达刷新空闲计时：只发心跳不给正文时也能断开并触发切号；
+                // 收到 [DONE] 立即停止，不等上游迟迟关闭 TCP。
+                val watchdog = Http.IdleWatchdog(idleTimeoutMs.coerceAtLeast(10_000L)) {
+                    runCatching { connection.disconnect() }
+                }
+                try {
+                    watchdog.start()
+                    SseReader.read(watchdog.wrap(connection.inputStream)) { frame ->
+                        accumulator.feed(frame)
+                        !accumulator.isTerminal
+                    }
+                    if (watchdog.timedOut && !resultTerminated(accumulator)) {
+                        throw java.net.SocketTimeoutException("上游 SSE 空闲超过 ${idleTimeoutMs / 1000}s 未产出新数据")
+                    }
+                } finally {
+                    watchdog.cancel()
+                }
             }
+        } catch (e: ApiException) {
+            val classified = OpenAiSseAccumulator.classifyUpstreamFailure(
+                runCatching { JSONObject(e.responseBody).opt("code") }.getOrNull(),
+                e.responseBody,
+                e.statusCode,
+            )
+            if (classified != e.statusCode || e.message.isNullOrBlank() || e.message.startsWith("上游 HTTP")) {
+                throw ApiException(classified, e.responseBody, e.message ?: Http.extractErrorMessage(e.responseBody), e.retryAfterMs)
+            }
+            throw e
         }
         val result = accumulator.result(started, account.channel, model.modelId, account.id)
         if (!accumulator.sawAnyFrame) {
@@ -329,6 +356,8 @@ object WorkBuddyApi {
         }
         return result
     }
+
+    private fun resultTerminated(acc: OpenAiSseAccumulator): Boolean = acc.isTerminal
 
     /** 账号可用额度：POST /v2/billing/meter/get-user-resource，汇总未过期资源包的剩余量。 */
     suspend fun fetchQuotaSnapshot(account: Account): QuotaSnapshot? {
@@ -473,7 +502,7 @@ object WorkBuddyApi {
         return p.userAgent
     }
 
-    private fun chatHeaders(account: Account, modelId: String): Map<String, String> {
+    private fun chatHeaders(account: Account, modelId: String, conversationSeed: String = ""): Map<String, String> {
         val p = product(account.channel) ?: error("不支持的 WorkBuddy 渠道")
         val headers = mutableMapOf(
             "Authorization" to "Bearer ${account.accessToken}",
@@ -488,8 +517,10 @@ object WorkBuddyApi {
             "Accept" to "text/event-stream",
         )
         headers.putAll(identityHeaders(account))
+        // 会话 ID 由 prompt_cache_key / 会话种子稳定派生：同一对话跨轮不变，
+        // 不再像旧实现那样每次请求生成新的 X-Conversation-ID 打断上游会话与缓存。
+        val conversationId = if (conversationSeed.isNotBlank()) canonicalUuid(conversationSeed) else UUID.randomUUID().toString()
         if (p.channel == Channel.WORKBUDDY_INTL) {
-            val conversationId = UUID.randomUUID().toString()
             val messageId = UUID.randomUUID().toString()
             val requestId = UUID.randomUUID().toString().replace("-", "")
             val traceId = randomHex(32)
@@ -519,8 +550,22 @@ object WorkBuddyApi {
                     "X-B3-Sampled" to "1",
                 ),
             )
+        } else {
+            // 对齐上游 Node channel-pack：国内版同样默认携带稳定的 X-Conversation-ID。
+            headers["X-Conversation-ID"] = conversationId
+            headers["X-Conversation-Message-ID"] = UUID.randomUUID().toString()
+            headers["X-Conversation-Request-ID"] = UUID.randomUUID().toString()
         }
         return headers
+    }
+
+    private fun canonicalUuid(seed: String): String {
+        val trimmed = seed.trim()
+        if (trimmed.matches(Regex("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))) {
+            return trimmed.lowercase()
+        }
+        val h = sha256Hex("wb-conv:$trimmed")
+        return "${h.substring(0, 8)}-${h.substring(8, 12)}-4${h.substring(13, 16)}-a${h.substring(17, 20)}-${h.substring(20, 32)}"
     }
 
     private fun buildChatBody(model: ModelInfo, request: ChatRequest, p: WorkBuddyProduct): JSONObject {
@@ -561,7 +606,8 @@ object WorkBuddyApi {
         body.put("model", model.modelId)
         body.put("messages", messages)
         body.put("stream", true)
-        body.put("prompt_cache_key", request.promptCacheKey ?: request.sessionKey)
+        val cacheKey = (request.promptCacheKey ?: request.sessionKey).trim()
+        if (cacheKey.isNotEmpty()) body.put("prompt_cache_key", cacheKey)
         val sendTools = request.toolChoice != "none"
         if (sendTools && request.tools.isNotEmpty()) {
             val tools = JSONArray()

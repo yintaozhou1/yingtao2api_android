@@ -110,10 +110,11 @@ object ChannelApi {
         request: ChatRequest,
         timeoutMs: Int = 120_000,
         onDelta: (ChatDelta) -> Unit,
+        idleTimeoutMs: Int = timeoutMs,
     ): ChatResult = when (account.channel) {
-        Channel.WORKBUDDY_CN.id, Channel.WORKBUDDY_INTL.id -> WorkBuddyApi.chat(account, model, request, timeoutMs, onDelta)
-        Channel.TRAE.id -> TraeApi.chat(account, model, request, timeoutMs, onDelta)
-        Channel.RACCOON.id -> RaccoonApi.chat(account, model, request, timeoutMs, onDelta)
+        Channel.WORKBUDDY_CN.id, Channel.WORKBUDDY_INTL.id -> WorkBuddyApi.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+        Channel.TRAE.id -> TraeApi.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+        Channel.RACCOON.id -> RaccoonApi.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
         else -> ChatResult(ok = false, error = "不支持的渠道", statusCode = 400)
     }
 

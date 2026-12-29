@@ -152,7 +152,10 @@ class GatewayServer(
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
             val request = readRequest(input) ?: return
-            route(request, output)
+            // 请求头/体读完后取消 30s 读超时：流式响应期间不向客户端继续读数据，
+            // 避免某些客户端 keep-alive 探测触发异常；写超时由 socket 自身控制。
+            socket.soTimeout = 0
+            route(request, output, socket)
         } catch (e: BodyTooLargeException) {
             runCatching { writeError(BufferedOutputStream(socket.getOutputStream()), 413, e.message ?: "request body is too large", code = "request_too_large") }
         } catch (e: BadRequestException) {
@@ -165,7 +168,7 @@ class GatewayServer(
         }
     }
 
-    private fun route(request: HttpRequest, output: OutputStream) {
+    private fun route(request: HttpRequest, output: OutputStream, socket: Socket) {
         val path = request.path.trimEnd('/').ifEmpty { "/" }
         if (request.method == "OPTIONS") {
             writeEmpty(output, 204, corsHeaders())
@@ -182,9 +185,9 @@ class GatewayServer(
         when {
             request.method == "GET" && (path == "/v1/models" || path == "/models") -> handleModels(output)
             request.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions") ->
-                handleChat(request, output)
+                handleChat(request, output, socket)
             request.method == "POST" && (path == "/v1/responses" || path == "/responses") ->
-                handleResponses(request, output)
+                handleResponses(request, output, socket)
             else -> writeError(output, 404, "no route for ${request.method} ${path}", code = "not_found")
         }
     }
@@ -223,7 +226,31 @@ class GatewayServer(
         writeJson(output, 200, JSONObject().put("object", "list").put("data", arr))
     }
 
-    private fun handleChat(request: HttpRequest, output: OutputStream) {
+    private class ClientDisconnectedException : IOException("client disconnected")
+
+    /** 15s 一次的 SSE 注释心跳（与 deferred-response 同语义）：首 Token 等待期保持下游连接活跃，不算正文输出。 */
+    private class SseKeepAlive(private val writer: SseWriter) {
+        private val stopped = AtomicBoolean(false)
+        private val thread = Thread({
+            try {
+                while (!stopped.get()) {
+                    Thread.sleep(15_000L)
+                    if (stopped.get()) break
+                    runCatching { writer.keepAlive() }
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }, "cherry-sse-keepalive").apply { isDaemon = true }
+
+        fun start() = thread.start()
+        fun stop() {
+            stopped.set(true)
+            thread.interrupt()
+        }
+    }
+
+    private fun handleChat(request: HttpRequest, output: OutputStream, socket: Socket) {
         val startedAt = System.currentTimeMillis()
         val body = parseJsonBody(request.body)
         if (body == null) {
@@ -241,15 +268,18 @@ class GatewayServer(
         val (channel, model) = resolved
         val stream = body.optBoolean("stream", false)
         val sessionKey = sessionKey(body, request.headers)
-        val chatRequest = parseChatRequest(body, sessionKey)
+        val cacheKeyText = promptCacheKey(body, sessionKey)
+        val chatRequest = parseChatRequest(body, sessionKey, cacheKeyText)
         if (chatRequest.messages.isEmpty()) {
             val result = ChatResult(ok = false, error = "`messages` must be a non-empty array", statusCode = 400, channel = channel, model = model.modelId)
             recordFailure("/v1/chat/completions", modelKeyRequested, result, stream, startedAt)
             writeError(output, 400, result.error, code = "invalid_request")
             return
         }
+        // 本地响应缓存按完整请求体（含 model/messages/tools/temperature 等）匹配，
+        // 不掺 sessionKey：同一对话内容换账号或缺 sessionKey 时也应命中同一份缓存。
         val cacheKey = if (!stream && repo.settings.value.responseCacheEnabled) {
-            sha256Hex("chat|$sessionKey|${body}")
+            sha256Hex("chat|${body.toString()}")
         } else null
         if (cacheKey != null) {
             val cached = cache.get(cacheKey)
@@ -275,26 +305,55 @@ class GatewayServer(
         val created = System.currentTimeMillis() / 1000L
         val writer = SseWriter(output)
         var emitted = false
-        val result = executeChat(channel, model, chatRequest, endpoint, true, startedAt) { delta ->
-            if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
-                emitted = true
-                writer.start()
-                sendChatDelta(writer, id, created, modelKeyRequested, delta)
+        var roleSent = false
+        val keepAlive = SseKeepAlive(writer)
+        keepAlive.start()
+        val result = try {
+            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = socket) { delta ->
+                if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
+                    synchronized(writer) {
+                        emitted = true
+                        writer.start()
+                        if (!roleSent) {
+                            roleSent = true
+                            sendChatRoleChunk(writer, id, created, modelKeyRequested)
+                        }
+                        sendChatDelta(writer, id, created, modelKeyRequested, delta)
+                    }
+                }
             }
+        } catch (_: ClientDisconnectedException) {
+            return
+        } finally {
+            keepAlive.stop()
         }
-        if (!result.ok && !emitted) {
+        if (!result.ok && !emitted && !writer.started) {
             writeError(output, result.statusCode.coerceIn(400, 599), result.error.ifBlank { "upstream error" }, type = errorType(result.statusCode), code = errorCode(result.statusCode))
             return
         }
-        writer.start()
         if (!result.ok) {
             writer.send(JSONObject().put("error", JSONObject().put("message", result.error).put("type", "server_error").put("code", "upstream_error")).toString())
             writer.send("[DONE]")
             writer.close()
             return
         }
+        // 保证首个 chunk 带 delta.role（OpenAI 官方流式规范）。
+        if (!roleSent) sendChatRoleChunk(writer, id, created, modelKeyRequested)
         sendChatFinish(writer, id, created, modelKeyRequested, result)
         writer.close()
+    }
+
+    private fun sendChatRoleChunk(writer: SseWriter, id: String, created: Long, model: String) {
+        val obj = JSONObject()
+            .put("id", id)
+            .put("object", "chat.completion.chunk")
+            .put("created", created)
+            .put("model", model)
+            .put(
+                "choices",
+                JSONArray().put(JSONObject().put("index", 0).put("delta", JSONObject().put("role", "assistant").put("content", "")).put("finish_reason", JSONObject.NULL)),
+            )
+        writer.send(obj.toString())
     }
 
     private fun sendChatDelta(writer: SseWriter, id: String, created: Long, model: String, delta: ChatDelta) {
@@ -377,7 +436,7 @@ class GatewayServer(
         writeJson(output, 200, obj)
     }
 
-    private fun handleResponses(request: HttpRequest, output: OutputStream) {
+    private fun handleResponses(request: HttpRequest, output: OutputStream, socket: Socket) {
         val startedAt = System.currentTimeMillis()
         val body = parseJsonBody(request.body)
         if (body == null) {
@@ -404,7 +463,7 @@ class GatewayServer(
         val (channel, model) = resolved
         val stream = body.optBoolean("stream", false)
         val sessionKey = sessionKey(body, request.headers)
-        val chatRequest = parseResponsesRequest(body, sessionKey)
+        val chatRequest = parseResponsesRequest(body, sessionKey, promptCacheKey(body, sessionKey))
         if (chatRequest == null) {
             writeError(output, 400, "invalid responses input", code = "invalid_request")
             return
@@ -424,13 +483,23 @@ class GatewayServer(
         val writer = SseWriter(output)
         val responsesWriter = ResponsesStreamWriter(writer, responseId, modelKeyRequested, createdAt, body)
         var emitted = false
-        val result = executeChat(channel, model, chatRequest, endpoint, true, startedAt) { delta ->
-            if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
-                emitted = true
-                responsesWriter.onDelta(delta)
+        val keepAlive = SseKeepAlive(writer)
+        keepAlive.start()
+        val result = try {
+            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = socket) { delta ->
+                if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
+                    synchronized(writer) {
+                        emitted = true
+                        responsesWriter.onDelta(delta)
+                    }
+                }
             }
+        } catch (_: ClientDisconnectedException) {
+            return
+        } finally {
+            keepAlive.stop()
         }
-        if (!result.ok && !emitted) {
+        if (!result.ok && !emitted && !writer.started) {
             writeError(output, result.statusCode.coerceIn(400, 599), result.error.ifBlank { "upstream error" }, type = errorType(result.statusCode), code = errorCode(result.statusCode))
             return
         }
@@ -449,58 +518,205 @@ class GatewayServer(
         endpoint: String,
         stream: Boolean,
         startedAt: Long,
+        socket: Socket? = null,
         onDelta: (ChatDelta) -> Unit,
     ): ChatResult {
-        val candidates = repo.candidateAccounts(channel, request.sessionKey)
+        val candidates = repo.candidateAccounts(channel, request.sessionKey, model.modelId)
         if (candidates.isEmpty()) {
             val result = ChatResult(ok = false, error = "no logged-in account for ${Channel.fromId(channel)?.displayName ?: channel}", statusCode = 503, channel = channel, model = model.modelId)
             recordFailure(endpoint, model.key, result, stream, startedAt)
             return result
         }
-        val maxAttempts = min(candidates.size, repo.settings.value.maxRetries.coerceAtLeast(1))
+        // 重试上限只限制「已发起对话且失败」的次数；刷新失败没发出请求的账号不占预算。
+        // 保证至少尝试前 4 个候选（旧存档默认 maxRetries=3 时也不会少切一个号）。
+        val maxRetries = repo.settings.value.maxRetries.coerceAtLeast(1)
+        val maxAttempts = min(candidates.size, maxOf(maxRetries, 4))
         val timeoutMs = (repo.settings.value.requestTimeoutSeconds * 1000).coerceAtLeast(5_000)
+        val idleTimeoutMs = timeoutMs
         var last: ChatResult? = null
-        for (candidate in candidates.take(maxAttempts)) {
-            val account = runBlocking { repo.ensureFreshToken(candidate) } ?: continue
+        val triedIds = HashSet<String>()
+        var attempts = 0
+        for (candidate in candidates) {
+            if (candidate.id in triedIds) continue
+            if (attempts >= maxAttempts) break
+            val account = try {
+                runBlocking { repo.ensureFreshToken(candidate) }
+            } catch (e: Throwable) {
+                null
+            }
+            if (account == null || account.needsRelogin || account.disabled || account.accessToken.isBlank()) {
+                // 刷新不出可用 token：不占对话尝试预算，直接跳下一个候选。
+                continue
+            }
+            triedIds.add(account.id)
+            attempts++
             var attemptEmitted = false
+            var firstByteSent = false
             val attempt = try {
                 runBlocking {
-                    ChannelApi.chat(account, model, request, timeoutMs) { delta ->
+                    ChannelApi.chat(account, model, request, timeoutMs, { delta ->
                         if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
                             attemptEmitted = true
                         }
-                        onDelta(delta)
-                    }
+                        // 非流式请求的增量只在网关内部聚合，不向客户端发送；
+                        // 因此非流式即使收到半截内容后失败，也可以安全丢弃并切号重试。
+                        if (stream) {
+                            if (!clientSocketAlive(socket)) throw ClientDisconnectedException()
+                            try {
+                                onDelta(delta)
+                            } catch (e: ClientDisconnectedException) {
+                                throw e
+                            } catch (e: IOException) {
+                                throw ClientDisconnectedException()
+                            }
+                            firstByteSent = true
+                        }
+                    }, idleTimeoutMs)
                 }
+            } catch (e: ClientDisconnectedException) {
+                return ChatResult(
+                    ok = false,
+                    error = "client disconnected",
+                    statusCode = 499,
+                    channel = channel,
+                    model = model.modelId,
+                    accountId = account.id,
+                    durationMs = System.currentTimeMillis() - startedAt,
+                ).also { recordRequest(endpoint, model.key, it, stream, false, startedAt) }
             } catch (e: ApiException) {
-                ChatResult(ok = false, error = e.message ?: "upstream HTTP ${e.statusCode}", statusCode = e.statusCode, channel = channel, model = model.modelId, accountId = account.id)
+                ChatResult(
+                    ok = false,
+                    error = Http.extractErrorMessage(e.responseBody).takeIf { it.isNotBlank() } ?: (e.message ?: "upstream HTTP ${e.statusCode}"),
+                    statusCode = OpenAiSseAccumulator.classifyUpstreamFailure(
+                        runCatching { JSONObject(e.responseBody).opt("code") }.getOrNull(),
+                        e.responseBody,
+                        e.statusCode,
+                    ),
+                    retryAfterMs = e.retryAfterMs,
+                    channel = channel,
+                    model = model.modelId,
+                    accountId = account.id,
+                    durationMs = System.currentTimeMillis() - startedAt,
+                )
             } catch (e: Throwable) {
-                ChatResult(ok = false, error = e.message ?: "transport error", statusCode = 502, channel = channel, model = model.modelId, accountId = account.id)
+                val isTimeout = e is java.net.SocketTimeoutException
+                ChatResult(
+                    ok = false,
+                    error = e.message?.take(300) ?: if (isTimeout) "上游响应超时" else "transport error",
+                    statusCode = if (isTimeout) 504 else 502,
+                    channel = channel,
+                    model = model.modelId,
+                    accountId = account.id,
+                    durationMs = System.currentTimeMillis() - startedAt,
+                )
             }
             last = attempt
             if (attempt.ok) {
+                // 成功后才提交粘性：后备账号成功会把该会话绑定迁移到真正健康的账号。
+                repo.clearCooldownsForAccount(account.id)
+                repo.commitStickyAccount(channel, request.sessionKey, account.id)
                 repo.recordUsage(account.id)
-                val finalResult = attempt.copy(accountId = account.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
+                val finalResult = attempt.copy(
+                    accountId = account.id,
+                    text = if (stream) attempt.text else attempt.text,
+                    durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt),
+                )
                 recordRequest(endpoint, model.key, finalResult, stream, false, startedAt)
                 return finalResult
             }
-            // 已向客户端输出过内容后不换账号重放，终止当前流。
-            if (attemptEmitted) {
+
+            // 健康标记放在「是否已向客户端输出」判断之前：即使流已中止，也要把坏号标记/冷却，
+            // 否则下一个请求粘性表仍把它选回来。
+            applyAccountFailureHealth(account, model.modelId, attempt, firstByteSent)
+
+            // 已向客户端流式输出过内容后不换账号重放（避免两段不同回复拼在一起）。
+            if (stream && attemptEmitted) {
                 val failed = attempt.copy(accountId = account.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
                 recordRequest(endpoint, model.key, failed, stream, false, startedAt)
                 return failed
             }
-            if (attempt.statusCode == 400) {
-                recordRequest(endpoint, model.key, attempt, stream, false, startedAt)
-                return attempt
+
+            // 纯请求格式错误（与账号无关）不盲目轮换烧号：参数错误、prompt 超长、code 11128。
+            if (isRequestLevelError(attempt)) {
+                val failed = attempt.copy(accountId = account.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
+                recordRequest(endpoint, model.key, failed, stream, false, startedAt)
+                return failed
             }
-            if (attempt.statusCode == 401 || attempt.statusCode == 403) {
-                repo.markNeedsReloginIfToken(account.id, account.accessToken)
-            }
+            // 继续尝试下一个候选账号。
         }
         val result = last ?: ChatResult(ok = false, error = "no available account", statusCode = 503, channel = channel, model = model.modelId)
-        recordRequest(endpoint, model.key, result, stream, false, startedAt)
+        recordRequest(endpoint, model.key, result.copy(accountId = result.accountId), stream, false, startedAt)
         return result
+    }
+
+    private fun clientSocketAlive(socket: Socket?): Boolean {
+        if (socket == null) return true
+        return !socket.isClosed
+    }
+
+    private fun isRequestLevelError(attempt: ChatResult): Boolean {
+        val err = attempt.error
+        if (Regex("11128|prompt\\s+is\\s+too\\s+long|context\\s+(length|window)|invalid_request_error|first message is not system", RegexOption.IGNORE_CASE).containsMatchIn(err)) {
+            return true
+        }
+        // 普通 400 参数错误：非限流/非额度/非凭证类 400 不换号。
+        return attempt.statusCode == 400
+    }
+
+    private fun applyAccountFailureHealth(account: com.all.yt.data.Account, modelId: String, attempt: ChatResult, emitted: Boolean) {
+        val err = attempt.error
+        val lower = err.lowercase()
+        when (attempt.statusCode) {
+            401 -> {
+                // 401 确认当前 access token 被拒：标记需重登（仅当 token 未变）并踢出候选。
+                repo.markNeedsReloginIfToken(account.id, account.accessToken)
+                repo.invalidateStickyAccount(account.id)
+            }
+            403 -> {
+                // 403 区分凭证失效与内容安全/端点拒绝（如 11140 安全策略、access_rejected）。
+                val isContentPolicy = Regex("11140|request illegal|安全审核|safety review", RegexOption.IGNORE_CASE).containsMatchIn(err)
+                val isEndpointReject = err.contains("4011") || err.contains("access_rejected")
+                when {
+                    isContentPolicy || isEndpointReject -> {
+                        // 内容/路由级拒绝与账号资格弱相关，短冷却或不冷却；不标死账号。
+                        if (!isContentPolicy) repo.coolDownAccount(account.id, modelId, attempt.retryAfterMs ?: 60_000L, modelScoped = true)
+                    }
+                    else -> {
+                        // 普通 403 可能是封禁/权限异常：短冷却并解绑粘性，让其它账号先服务。
+                        repo.coolDownAccount(account.id, modelId, attempt.retryAfterMs ?: 120_000L)
+                        repo.invalidateStickyAccount(account.id)
+                    }
+                }
+            }
+            429, 402 -> {
+                // 限流/额度不足：先冷却再切号。TRAE 4011/4017/3004 软限流短冷却；明确日限额冷却更久。
+                val retryAfter = attempt.retryAfterMs
+                val perDay = Regex("per.?day|daily|每天|今日|当日|每日", RegexOption.IGNORE_CASE).containsMatchIn(err)
+                val quotaExhausted = attempt.statusCode == 402 ||
+                    Regex("积分不足|余额不足|insufficient[_\\s]+(points|balance|credits)|exceeded the quota|4008", RegexOption.IGNORE_CASE).containsMatchIn(err)
+                val duration = when {
+                    retryAfter != null -> retryAfter.coerceAtLeast(10_000L)
+                    perDay || (quotaExhausted && channel != Channel.TRAE.id) -> 30 * 60_000L
+                    else -> 120_000L
+                }
+                // 纯单模型配额（如某模型单独限流）只对模型生效；账号积分/额度不足是账号级。
+                val modelScoped = !quotaExhausted && Regex("rate.?limit|RPM|TPM|频率限制", RegexOption.IGNORE_CASE).containsMatchIn(err)
+                repo.coolDownAccount(account.id, modelId, duration, modelScoped = modelScoped)
+                repo.invalidateStickyAccount(account.id)
+            }
+            502, 503, 504 -> {
+                // 上游网关/超时/流中断：先给同号 10s 短冷却，同时立刻切其它账号；避免连续请求都砸向同一故障节点。
+                if (attempt.ttftMs == 0L || !emitted) {
+                    repo.coolDownAccount(account.id, modelId, 10_000L)
+                    repo.invalidateStickyAccount(account.id)
+                }
+            }
+            else -> {
+                if (attempt.statusCode !in 400..499) {
+                    repo.coolDownAccount(account.id, modelId, 15_000L)
+                }
+            }
+        }
     }
 
     private fun resolveModel(requested: String): Pair<String, ModelInfo>? {
@@ -517,28 +733,36 @@ class GatewayServer(
             val modelId = clean.substring(slash + 1)
             if (Channel.fromId(channel) != null) {
                 val model = repo.modelByKey("$channel/$modelId") ?: return null
-                if (repo.settings.value.whitelistOnly && !model.enabled) return null
+                if (!model.enabled) return null
                 return channel to model
             }
         }
         val matches = repo.models.value.filter { it.modelId == clean || it.key == clean }
-            .filter { !repo.settings.value.whitelistOnly || it.enabled }
+            .filter { it.enabled }
         return if (matches.size == 1) matches.first().channel to matches.first() else null
     }
 
     private fun sessionKey(body: JSONObject, headers: Map<String, String>): String {
+        fun str(key: String): String = (body.opt(key) as? String).orEmpty().trim()
+        // 明确的会话/对话标识优先于 user：同一用户的多个对话不应互相抢占账号与缓存会话。
         val candidates = listOf(
-            body.optString("user"),
-            body.optString("conversation"),
-            body.optString("session_id"),
-            body.optString("prompt_cache_key"),
-            headers["x-session-id"].orEmpty(),
-            headers["x-conversation-id"].orEmpty(),
+            headers["x-session-id"].orEmpty().trim(),
+            headers["x-conversation-id"].orEmpty().trim(),
+            str("conversation_id"),
+            str("session_id"),
+            str("conversation"),
+            str("prompt_cache_key"),
+            str("user"),
         )
-        return candidates.firstOrNull { it.isNotBlank() } ?: "shared"
+        return candidates.firstOrNull { it.isNotBlank() }?.take(256).orEmpty()
     }
 
-    private fun parseChatRequest(body: JSONObject, sessionKey: String): ChatRequest {
+    private fun promptCacheKey(body: JSONObject, sessionKey: String): String? {
+        val explicit = (body.opt("prompt_cache_key") as? String)?.trim().orEmpty()
+        return explicit.ifBlank { sessionKey.ifBlank { null } }
+    }
+
+    private fun parseChatRequest(body: JSONObject, sessionKey: String, cacheKey: String? = null): ChatRequest {
         val messages = parseMessages(body.optJSONArray("messages"))
         val tools = parseTools(body.optJSONArray("tools"))
         val maxTokens = body.optInt("max_completion_tokens", 0).takeIf { it > 0 }
@@ -564,11 +788,11 @@ class GatewayServer(
             stop = stop,
             reasoningEffort = effort,
             sessionKey = sessionKey,
-            promptCacheKey = body.optString("prompt_cache_key").ifBlank { sessionKey },
+            promptCacheKey = cacheKey ?: promptCacheKey(body, sessionKey),
         )
     }
 
-    private fun parseResponsesRequest(body: JSONObject, sessionKey: String): ChatRequest? {
+    private fun parseResponsesRequest(body: JSONObject, sessionKey: String, cacheKey: String? = null): ChatRequest? {
         val messages = mutableListOf<ChatMessage>()
         val instructions = body.optString("instructions")
         if (instructions.isNotBlank()) messages.add(ChatMessage(role = "system", content = instructions))
@@ -606,7 +830,7 @@ class GatewayServer(
             temperature = temperature,
             reasoningEffort = effort,
             sessionKey = sessionKey,
-            promptCacheKey = sessionKey,
+            promptCacheKey = cacheKey ?: promptCacheKey(body, sessionKey),
         )
     }
 
@@ -1319,7 +1543,7 @@ class GatewayServer(
             .append("Content-Length: ").append(body.size).append("\r\n")
             .append("Cache-Control: no-store\r\n")
             .append("Access-Control-Allow-Origin: *\r\n")
-            .append("Access-Control-Allow-Headers: authorization, content-type, x-api-key\r\n")
+            .append("Access-Control-Allow-Headers: authorization, content-type, x-api-key, x-session-id, x-conversation-id, conversation-id\r\n")
             .append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
             .append("Connection: close\r\n\r\n")
         output.write(headers.toString().toByteArray(Charsets.UTF_8))
@@ -1354,7 +1578,7 @@ class GatewayServer(
 
     private fun corsHeaders(): Map<String, String> = mapOf(
         "Access-Control-Allow-Origin" to "*",
-        "Access-Control-Allow-Headers" to "authorization, content-type, x-api-key",
+        "Access-Control-Allow-Headers" to "authorization, content-type, x-api-key, x-session-id, x-conversation-id, conversation-id",
         "Access-Control-Allow-Methods" to "GET, POST, OPTIONS",
         "Access-Control-Max-Age" to "600",
     )
@@ -1387,9 +1611,20 @@ class GatewayServer(
     private class BadRequestException(message: String) : IOException(message)
 
     private inner class SseWriter(private val output: OutputStream) {
+        @Volatile
         var started = false
             private set
 
+        @Synchronized
+        fun keepAlive() {
+            // 只有已提交 SSE 流（writer.started）才发注释心跳；首段前不提交 200 头，
+            // 这样上游首 Token 前失败仍能切号并以正常 HTTP 4xx/5xx 返回错误给客户端。
+            if (started) {
+                runCatching { writeChunk(": ping\n\n".toByteArray(Charsets.UTF_8)) }
+            }
+        }
+
+        @Synchronized
         fun start() {
             if (started) return
             started = true
@@ -1404,6 +1639,7 @@ class GatewayServer(
             output.flush()
         }
 
+        @Synchronized
         fun send(data: String, event: String? = null) {
             start()
             val payload = buildString {
@@ -1413,6 +1649,7 @@ class GatewayServer(
             writeChunk(payload.toByteArray(Charsets.UTF_8))
         }
 
+        @Synchronized
         fun close() {
             if (!started) return
             runCatching {

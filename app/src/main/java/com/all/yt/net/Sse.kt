@@ -26,6 +26,10 @@ class OpenAiSseAccumulator(
     private var sawDone = false
     val isTerminal: Boolean get() = sawDone || errorMessage != null
     private var firstDeltaAt = 0L
+    var statusCode: Int = 0
+        private set
+    var retryAfterMs: Long? = null
+        private set
     var sawAnyFrame = false
         private set
     var errorMessage: String? = null
@@ -46,15 +50,32 @@ class OpenAiSseAccumulator(
         }
         val obj = runCatching { JSONObject(data) }.getOrNull() ?: return
         sawAnyFrame = true
+        val topCode = obj.opt("code")?.toString().orEmpty()
+        val topMessage = obj.optString("message").ifBlank { obj.optString("msg") }
+        // HTTP 200 下发的业务错误：{code:6004/402/401, message:...}（无 choices）。
+        if (obj.optJSONArray("choices") == null && obj.optJSONObject("error") == null &&
+            topCode.isNotBlank() && topCode != "0" && topCode != "200" && topMessage.isNotBlank()
+        ) {
+            statusCode = classifyUpstreamFailure(obj.opt("code"), topMessage, 502)
+            errorMessage = topMessage
+            return
+        }
         obj.optJSONObject("error")?.let { err ->
-            errorMessage = err.optString("message").ifBlank { err.toString() }
+            val code = err.opt("code") ?: obj.opt("code")
+            val msg = err.optString("message").ifBlank { err.optString("msg") }.ifBlank { err.toString() }
+            statusCode = classifyUpstreamFailure(code, msg, 502)
+            errorMessage = msg
             return
         }
         obj.optJSONObject("usage")?.let { u ->
             sawUsage = true
             usage = parseUsage(u)
         }
-        val choices = obj.optJSONArray("choices") ?: return
+        val choices = obj.optJSONArray("choices") ?: run {
+            // 某些上游把 finish_reason 放在顶层（如 {code:0, finish_reason:"stop"}），有就收下。
+            obj.optString("finish_reason").takeIf { it.isNotBlank() && it != "null" }?.let { finishReason = it }
+            return
+        }
         val choice = choices.optJSONObject(0) ?: return
         val delta = choice.optJSONObject("delta") ?: choice.optJSONObject("message")
         if (delta != null) {
@@ -126,6 +147,7 @@ class OpenAiSseAccumulator(
         val terminated = finishReason != null || sawDone
         val completed = errorMessage == null && sawAnyFrame && terminated
         val error = errorMessage ?: if (!completed) "上游 SSE 提前结束（未收到 finish_reason/[DONE]）" else ""
+        val rawStatus = statusCode.takeIf { it in 400..599 } ?: 502
         return ChatResult(
             ok = completed,
             text = text.toString(),
@@ -134,7 +156,8 @@ class OpenAiSseAccumulator(
             finishReason = effectiveFinish,
             usage = effectiveUsage,
             error = error,
-            statusCode = if (completed) 200 else 502,
+            statusCode = if (completed) 200 else rawStatus,
+            retryAfterMs = retryAfterMs,
             ttftMs = if (firstDeltaAt > 0) firstDeltaAt - startedAt else 0L,
             durationMs = now - startedAt,
             channel = channel,
@@ -144,6 +167,31 @@ class OpenAiSseAccumulator(
     }
 
     companion object {
+        /** 把上游业务错误码（可能藏在 HTTP 200 或 400 body 里）映射为可路由决策的状态码。 */
+        fun classifyUpstreamFailure(code: Any?, message: String, httpStatus: Int): Int {
+            val codeStr = code?.toString()?.trim().orEmpty()
+            // 有些错误体把业务码放在 message 里（如 "access_rejected [4011]" 或 "code: 4011"），一并提取。
+            val embeddedCode = Regex("\\b(4011|4017|3004|4008|4026|6004)\\b").find(message)?.value.orEmpty()
+            val effectiveCode = codeStr.ifBlank { embeddedCode }
+            val text = message.lowercase()
+            if (httpStatus == 401 || codeStr == "401" || text.contains("invalid token") || text.contains("token expired") ||
+                text.contains("unauthorized") || text.contains("登录态") || text.contains("令牌过期")
+            ) return 401
+            if (effectiveCode in setOf("4026", "4008", "402")) return 429
+            if (httpStatus == 402) return 402
+            if (httpStatus == 429 || effectiveCode in setOf("6004", "4011", "4017", "3004", "429") ||
+                Regex("rate.?limit|too many requests|频率限制|请求过快|频繁|积分不足|余额不足|insufficient[_\\s]+(points|balance|credits|quota)", RegexOption.IGNORE_CASE).containsMatchIn(text)
+            ) return 429
+            if (codeStr in setOf("1005") && httpStatus >= 400) return 429
+            if (httpStatus == 403 && !(text.contains("4011") || text.contains("access_rejected"))) {
+                // 内容安全拦截（如 WB code 11140）不封禁账号，保持 403 原样但不切号；
+                // 权限/套餐/额度不足则由冷却策略按业务文本处理。
+                return 403
+            }
+            if (httpStatus in 400..599) return httpStatus
+            return 502
+        }
+
         private fun parseUsage(u: JSONObject): TokenUsage {
             fun nonNeg(source: JSONObject?, key: String): Int? {
                 if (source == null || !source.has(key) || source.isNull(key)) return null
@@ -214,7 +262,11 @@ object SseReader {
 
     /** Delivers SSE frames, joining data lines with a newline. Return false to stop reading. */
     fun read(connection: HttpURLConnection, onData: (String) -> Boolean) {
-        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader -> read(reader, onData) }
+        read(connection.inputStream, onData)
+    }
+
+    fun read(input: java.io.InputStream, onData: (String) -> Boolean) {
+        input.bufferedReader(Charsets.UTF_8).use { reader -> read(reader, onData) }
     }
 
     internal fun read(reader: java.io.BufferedReader, onData: (String) -> Boolean) {

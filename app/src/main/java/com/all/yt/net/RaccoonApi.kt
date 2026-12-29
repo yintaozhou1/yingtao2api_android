@@ -230,6 +230,7 @@ object RaccoonApi {
         request: ChatRequest,
         timeoutMs: Int = 120_000,
         onDelta: (ChatDelta) -> Unit,
+        idleTimeoutMs: Int = timeoutMs,
     ): ChatResult {
         val started = System.currentTimeMillis()
         val headers = mutableMapOf(
@@ -243,17 +244,44 @@ object RaccoonApi {
         )
         val body = buildChatBody(model, request)
         val accumulator = OpenAiSseAccumulator(onDelta)
-        Http.withSse(
-            "$HOST$LLM_PREFIX/chat/completions",
-            headers,
-            body.toString(),
-            15_000,
-            readTimeoutMs = timeoutMs,
-        ) { connection ->
-            SseReader.read(connection) { frame ->
-                accumulator.feed(frame)
-                !accumulator.isTerminal
+        try {
+            Http.withSse(
+                "$HOST$LLM_PREFIX/chat/completions",
+                headers,
+                body.toString(),
+                15_000,
+                readTimeoutMs = timeoutMs,
+            ) { connection ->
+                val watchdog = Http.IdleWatchdog(idleTimeoutMs.coerceAtLeast(10_000L)) {
+                    runCatching { connection.disconnect() }
+                }
+                try {
+                    watchdog.start()
+                    SseReader.read(watchdog.wrap(connection.inputStream)) { frame ->
+                        accumulator.feed(frame)
+                        !accumulator.isTerminal
+                    }
+                    if (watchdog.timedOut && !accumulator.isTerminal && accumulator.errorMessage == null) {
+                        throw java.net.SocketTimeoutException("Raccoon SSE 空闲超过 ${idleTimeoutMs / 1000}s 未产出新数据")
+                    }
+                } finally {
+                    watchdog.cancel()
+                }
             }
+        } catch (e: ApiException) {
+            val root = runCatching { JSONObject(e.responseBody) }.getOrNull()
+            val errObj = root?.optJSONObject("error")
+            val bizCode = (errObj?.opt("code") ?: root?.opt("code"))?.toString()
+            val msg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: root?.optString("message")?.ifBlank { root.optString("msg") }
+                ?: e.responseBody
+            val classified = if (
+                bizCode == "402" || Regex("积分不足|余额不足|insufficient[_\\s]+(points|balance|credits)", RegexOption.IGNORE_CASE).containsMatchIn(msg)
+            ) 402 else OpenAiSseAccumulator.classifyUpstreamFailure(bizCode, msg, e.statusCode)
+            if (classified != e.statusCode) {
+                throw ApiException(classified, e.responseBody, msg.take(300).ifBlank { e.message.orEmpty() }, e.retryAfterMs)
+            }
+            throw e
         }
         val result = accumulator.result(started, account.channel, model.modelId, account.id)
         if (!accumulator.sawAnyFrame) return result.copy(ok = false, error = "Raccoon 上游返回空响应", statusCode = 502)

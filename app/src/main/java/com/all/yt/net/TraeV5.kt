@@ -142,7 +142,15 @@ object TraeV5 {
         val umid = hex(randomBytes(12))
         val turn = t.getJSONObject("turn")
         turn.put("user_message_id", umid)
-        turn.put("conversation_id", UUID.randomUUID().toString().replace("-", ""))
+        // conversation_id 按账号 + 会话种子稳定派生（32 位无连字符十六进制），
+        // 同一对话跨轮复用同一上游会话；不同账号用各自的会话空间，避免串会话。
+        val seed = (request.promptCacheKey ?: request.sessionKey).trim()
+        val conversationId = if (seed.isNotEmpty()) {
+            com.all.yt.data.sha256Hex("trae-v5-conv:${account.id}:$seed").take(32)
+        } else {
+            UUID.randomUUID().toString().replace("-", "")
+        }
+        turn.put("conversation_id", conversationId)
         turn.put("agent_run_id", "arun_" + hex(randomBytes(10)))
 
         val runContext = t.getJSONObject("run_context")
@@ -378,6 +386,7 @@ object TraeV5 {
         var usage: TokenUsage? = null
         var errorCode: String = ""
         var errorMessage: String = ""
+        var finished: Boolean = false
     }
 
     private fun readRound(
@@ -386,6 +395,7 @@ object TraeV5 {
         text: StringBuilder,
         reasoning: StringBuilder,
         state: RoundState,
+        idleTimeoutMs: Int,
     ): RoundResult {
         val result = RoundResult()
         var eventName = ""
@@ -405,6 +415,7 @@ object TraeV5 {
                 "error" -> {
                     result.errorCode = d.opt("code")?.toString().orEmpty()
                     result.errorMessage = d.optString("message").ifBlank { d.optString("msg").ifBlank { "Trae v5 returned an error" } }
+                    result.finished = true
                 }
                 "context_config" -> if (result.contextId.isEmpty()) result.contextId = d.optString("context_id")
                 "history" -> d.optJSONObject("history")?.optString("history_id")?.takeIf { it.isNotBlank() }?.let {
@@ -459,11 +470,17 @@ object TraeV5 {
                     val status = d.optString("status", "completed")
                     val fr = d.optString("finish_reason").ifBlank { d.optString("stop_reason") }
                     result.finishReason = fr.ifBlank { if (status == "completed") "stop" else "" }
+                    // 收到终止帧即停止读取：旧实现继续等上游 EOF，网关挂起收尾时会出现「说不全/卡住不结束」。
+                    result.finished = true
                 }
             }
         }
+        val watchdog = Http.IdleWatchdog(idleTimeoutMs.coerceAtLeast(10_000L)) {
+            runCatching { connection.disconnect() }
+        }
         try {
-            Http.readLines(connection) { line ->
+            watchdog.start()
+            Http.readLines(watchdog.wrap(connection.inputStream)) { line ->
                 val clean = line.trimEnd('\r')
                 if (clean.isEmpty()) {
                     handleFrame()
@@ -473,9 +490,14 @@ object TraeV5 {
                         clean.startsWith("data:") -> dataLines.add(clean.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it })
                     }
                 }
+                !result.finished
             }
             handleFrame()
+            if (watchdog.timedOut && !result.finished) {
+                throw java.net.SocketTimeoutException("TRAE v5 SSE 空闲超过 ${idleTimeoutMs / 1000}s 未产出新数据")
+            }
         } finally {
+            watchdog.cancel()
             runCatching { connection.disconnect() }
         }
         return result
@@ -579,6 +601,7 @@ object TraeV5 {
         request: ChatRequest,
         timeoutMs: Int = 120_000,
         onDelta: (ChatDelta) -> Unit,
+        idleTimeoutMs: Int = timeoutMs,
     ): ChatResult? {
         if (templateText == null) return null
         val started = System.currentTimeMillis()
@@ -591,6 +614,7 @@ object TraeV5 {
         var contextId = ""
         val historyIds = ArrayList<String>()
         var streamError = ""
+        var lastStreamStatus = 502
         var scale = 1.0
         var budgetRetried = false
 
@@ -617,7 +641,7 @@ object TraeV5 {
                     15_000,
                     timeoutMs,
                 ) { connection ->
-                    readRound(connection, onDelta, text, reasoning, state)
+                    readRound(connection, onDelta, text, reasoning, state, idleTimeoutMs)
                 }
             } catch (e: ApiException) {
                 val errBody = e.responseBody
@@ -648,11 +672,14 @@ object TraeV5 {
                     continue
                 }
                 // 403 + 4011/access_rejected 是端点/路由级拒绝（非凭证失效），不要向上暴露 403 让网关把账号标成需重登。
-                val outStatus = if (e.statusCode == 403 && (errBody.contains("4011") || errBody.contains("access_rejected"))) 429 else e.statusCode
+                val bizCode = runCatching { JSONObject(errBody).opt("code") }.getOrNull()
+                val outStatus = if (e.statusCode == 403 && (errBody.contains("4011") || errBody.contains("access_rejected"))) 429
+                    else OpenAiSseAccumulator.classifyUpstreamFailure(bizCode, errBody, e.statusCode)
                 return ChatResult(
                     ok = false,
-                    error = "TRAE v5 HTTP ${e.statusCode}：${errBody.take(300)}".trim(),
+                    error = "TRAE v5 HTTP ${e.statusCode}：${Http.extractErrorMessage(errBody).ifBlank { errBody.take(200) }}".trim(),
                     statusCode = outStatus,
+                    retryAfterMs = e.retryAfterMs,
                     channel = account.channel,
                     model = model.modelId,
                     accountId = account.id,
@@ -675,6 +702,7 @@ object TraeV5 {
                     continue
                 }
                 streamError = if (result.errorCode.isNotBlank()) "[${result.errorCode}] ${result.errorMessage}" else result.errorMessage
+                lastStreamStatus = OpenAiSseAccumulator.classifyUpstreamFailure(result.errorCode.ifBlank { null }, result.errorMessage, 502)
                 break
             }
             result.usage?.let { u ->
@@ -826,7 +854,7 @@ object TraeV5 {
             finishReason = finishReason,
             usage = usage,
             error = streamError.ifBlank { "TRAE v5 工具发现轮次超出上限" },
-            statusCode = 502,
+            statusCode = lastStreamStatus,
             ttftMs = if (state.firstDeltaAt > 0) state.firstDeltaAt - started else 0L,
             durationMs = now - started,
             channel = account.channel,
