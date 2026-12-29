@@ -66,35 +66,51 @@ class OverlayController(private val context: Context) {
         targetRow.invalidate()
     }
 
-    /** 屏幕可用边界 [left, top(状态栏下), right, bottom(导航栏上)]（屏幕像素）。 */
+    /** 悬浮窗真实在屏幕上的可用区域 [left, top, right, bottom]（屏幕像素，含挖孔/状态栏与导航栏 inset 修正）。 */
     private fun usableBounds(): IntArray {
         val rect = Rect()
         if (Build.VERSION.SDK_INT >= 30) {
-            rect.set(windowManager.currentWindowMetrics.bounds)
+            val metrics = windowManager.currentWindowMetrics
+            rect.set(metrics.bounds)
+            // 使用系统窗口 Insets 精确拿到状态栏/挖孔下沿与手势条上沿（比 resources dimen 更准）
+            val insets = metrics.windowInsets
+            val sysTop = insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.displayCutout()).top
+            val sysBottom = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+            return intArrayOf(rect.left, rect.top + sysTop, rect.right, rect.bottom - sysBottom)
         } else {
             val metrics = context.resources.displayMetrics
-            rect.set(0, 0, metrics.widthPixels, metrics.heightPixels)
+            val statusBarRes = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+            val statusBar = if (statusBarRes > 0) context.resources.getDimensionPixelSize(statusBarRes) else (24 * dp).roundToInt()
+            return intArrayOf(0, statusBar, metrics.widthPixels, metrics.heightPixels)
         }
-        val statusBarRes = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-        val statusBar = if (statusBarRes > 0) context.resources.getDimensionPixelSize(statusBarRes) else (24 * dp).roundToInt()
-        val navBarRes = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        val navBar = if (navBarRes > 0) context.resources.getDimensionPixelSize(navBarRes) else 0
-        return intArrayOf(rect.left, rect.top + statusBar, rect.right, rect.bottom - navBar)
     }
 
+    /**
+     * 按「屏幕实际坐标」夹紧悬浮窗位置。
+     * 不用 params.x/y 直接与屏幕像素比较（避免不同 ROM 下窗口父容器原点偏移导致上下限位不准），
+     * 而是通过 row.getLocationOnScreen() 读取当前真实屏幕位置，把偏差 delta 累加到 params.x/y 上。
+     */
     private fun clampExistingPosition() {
         val row = root ?: return
         val params = paramsRef ?: return
+        if (!row.isAttachedToWindow) return
         val (leftB, topB, rightB, bottomB) = usableBounds()
         val w = row.width.takeIf { it > 0 } ?: (130 * dp).roundToInt()
         val h = row.height.takeIf { it > 0 } ?: (34 * dp).roundToInt()
-        // 横向（x）：左右最多探出屏幕 1/2（至少保留 1/2 在屏幕内可拉回）；纵向（y）：完全不超出屏幕上下边界。
-        val minX = leftB - w / 2
-        val maxX = (rightB - w / 2).coerceAtLeast(minX)
-        val minY = topB
-        val maxY = (bottomB - h).coerceAtLeast(minY)
-        params.x = params.x.coerceIn(minX, maxX)
-        params.y = params.y.coerceIn(minY, maxY)
+        // 横向：左右最多探出屏幕 1/2（至少保留 1/2 在屏内可拉回）；纵向：完全不超出屏幕上下边界。
+        val minScreenX = leftB - w / 2
+        val maxScreenX = (rightB - w / 2).coerceAtLeast(minScreenX)
+        val minScreenY = topB
+        val maxScreenY = (bottomB - h).coerceAtLeast(minScreenY)
+
+        val loc = IntArray(2)
+        row.getLocationOnScreen(loc)
+        val curScreenX = loc[0]
+        val curScreenY = loc[1]
+        val clampedScreenX = curScreenX.coerceIn(minScreenX, maxScreenX)
+        val clampedScreenY = curScreenY.coerceIn(minScreenY, maxScreenY)
+        params.x += clampedScreenX - curScreenX
+        params.y += clampedScreenY - curScreenY
     }
 
     fun show(port: Int) {
@@ -146,27 +162,33 @@ class OverlayController(private val context: Context) {
         }
         paramsRef = params
 
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var downScreenX = 0
+        var downScreenY = 0
+        val locTmp = IntArray(2)
         var moved = false
         row.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
-                    startX = params.x
-                    startY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    row.getLocationOnScreen(locTmp)
+                    downScreenX = locTmp[0]
+                    downScreenY = locTmp[1]
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downX
-                    val dy = event.rawY - downY
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
                     if (kotlin.math.abs(dx) > 4 || kotlin.math.abs(dy) > 4) moved = true
-                    params.x = startX + dx.roundToInt()
-                    params.y = startY + dy.roundToInt()
+                    // 目标屏幕坐标 = 手指按下时屏幕位置 + 手指位移；把目标屏幕坐标转为对 params.x/y 的绝对修正
+                    row.getLocationOnScreen(locTmp)
+                    val targetScreenX = (downScreenX + dx).roundToInt()
+                    val targetScreenY = (downScreenY + dy).roundToInt()
+                    params.x += targetScreenX - locTmp[0]
+                    params.y += targetScreenY - locTmp[1]
                     clampExistingPosition()
                     runCatching { windowManager.updateViewLayout(row, params) }
                     true
