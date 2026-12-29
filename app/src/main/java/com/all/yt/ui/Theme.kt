@@ -83,6 +83,7 @@ fun CherryTheme(content: @Composable () -> Unit) {
     val themeFlow = remember(flow) { flow.map { it.themeSettings() }.distinctUntilChanged() }
     val loadedSettings by themeFlow.collectAsState(initial = null)
     val settings = loadedSettings ?: ThemeSettings("system", false, 0.5f)
+    // 默认跟随系统；仅当用户主动选过 "dark"/"light" 时才固定深浅色。
     val systemDark = isSystemInDarkTheme()
     val dark = when (settings.mode) {
         "light" -> false
