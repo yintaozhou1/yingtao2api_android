@@ -153,7 +153,7 @@ fun HomeScreen(
                         MetricTile(
                             label = "Token 总量",
                             value = formatNumber(stats.promptTokens + stats.completionTokens),
-                            caption = "输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)} · 缓存命中 ${formatPercent(stats.cacheHitRate)}",
+                            caption = "输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)} · 缓存命中 ${if (stats.cacheUnknown) "未知" else formatPercent(stats.cacheHitRate)}",
                             icon = "number",
                         )
                     },

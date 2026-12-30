@@ -437,6 +437,8 @@ class AppRepository private constructor() {
                 promptTokens = s.promptTokens + usage.promptTokens,
                 completionTokens = s.completionTokens + usage.completionTokens,
                 cachedTokens = s.cachedTokens + usage.cachedTokens,
+                // 未给出缓存读数（cacheUnknown）的请求输入 token 单独累计，供概览判定是否显示「未知」。
+                cacheUnknownPromptTokens = s.cacheUnknownPromptTokens + if (usage.cacheUnknown) usage.promptTokens.toLong() else 0L,
                 totalDurationMs = s.totalDurationMs + max(0L, durationMs),
                 totalTtftMs = s.totalTtftMs + if (ttftMs > 0) ttftMs else 0,
                 ttftSamples = s.ttftSamples + if (ttftMs > 0) 1 else 0,

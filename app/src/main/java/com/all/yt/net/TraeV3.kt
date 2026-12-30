@@ -942,8 +942,9 @@ internal object TraeV3 {
                 TraeBilling.settle(account, sessionId)?.let { billed ->
                     val cacheRead = billed.cacheRead ?: 0
                     val cacheWrite = billed.cacheWrite ?: 0
-                    val known = billed.cacheRead != null || cacheRead > 0 || cacheWrite > 0 || (billed.credits ?: 0.0) > 0.0
-                    if (known) {
+                    // Trae CN 自 2026-12-28 起结算记录的 cache_read_token 恒为 0（magpie-community/plugins#3102）：
+                    // 0 只表示上游没给读数，不等于未命中；只有非零值才当作真实命中回填，其余保持「未知」。
+                    if (cacheRead > 0 || cacheWrite > 0) {
                         finalUsage = finalUsage.copy(
                             cachedTokens = maxOf(finalUsage.cachedTokens, cacheRead),
                             cacheWriteTokens = maxOf(finalUsage.cacheWriteTokens, cacheWrite),

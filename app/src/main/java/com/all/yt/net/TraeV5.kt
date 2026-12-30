@@ -878,7 +878,9 @@ object TraeV5 {
             cacheRead = cacheRead.coerceIn(0, usage.promptTokens)
         }
         val cacheWrite = billed.cacheWrite ?: 0
-        val known = billed.cacheRead != null || cacheRead > 0 || cacheWrite > 0 || (billed.credits ?: 0.0) > 0.0
+        // Trae CN 自 2026-12-28 起结算记录的 cache_read_token 恒为 0（magpie-community/plugins#3102）：
+        // 0 只是上游没给读数，不等于未命中；只有非零值才当真实命中回填，其余保持「未知」。
+        val known = cacheRead > 0 || cacheWrite > 0
         return usage.copy(
             cachedTokens = maxOf(usage.cachedTokens, cacheRead),
             cacheWriteTokens = maxOf(usage.cacheWriteTokens, cacheWrite),

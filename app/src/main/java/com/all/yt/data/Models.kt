@@ -422,6 +422,8 @@ data class GatewayStats(
     val promptTokens: Long = 0L,
     val completionTokens: Long = 0L,
     val cachedTokens: Long = 0L,
+    /** 输入 token 中属于「上游未给出缓存读数（未知）」的部分；用于判定概览是否该显示未知。 */
+    val cacheUnknownPromptTokens: Long = 0L,
     val totalDurationMs: Long = 0L,
     val totalTtftMs: Long = 0L,
     val ttftSamples: Long = 0L,
@@ -438,9 +440,15 @@ data class GatewayStats(
         get() = if (totalRequests <= 0) 0.0 else successRequests.toDouble() / totalRequests
     val avgTtftMs: Long
         get() = if (ttftSamples <= 0) 0L else totalTtftMs / ttftSamples
-    /** 缓存命中率：缓存命中 token / 输入 token（无输入时为 0）。 */
+    /** 缓存命中率：缓存命中 token / 已知缓存读数的输入 token（无已知输入时为 0）。 */
     val cacheHitRate: Double
-        get() = if (promptTokens <= 0) 0.0 else cachedTokens.toDouble() / promptTokens.toDouble()
+        get() {
+            val knownPrompt = (promptTokens - cacheUnknownPromptTokens).coerceAtLeast(0L)
+            return if (knownPrompt <= 0L) 0.0 else cachedTokens.toDouble() / knownPrompt.toDouble()
+        }
+    /** 输入 token 全部来自未报告缓存的请求时为 true（此时概览应显示「未知」而不是 0%）。 */
+    val cacheUnknown: Boolean
+        get() = promptTokens > 0 && cacheUnknownPromptTokens >= promptTokens
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("startedAt", startedAt)
@@ -450,6 +458,7 @@ data class GatewayStats(
         put("promptTokens", promptTokens)
         put("completionTokens", completionTokens)
         put("cachedTokens", cachedTokens)
+        put("cacheUnknownPromptTokens", cacheUnknownPromptTokens)
         put("totalDurationMs", totalDurationMs)
         put("totalTtftMs", totalTtftMs)
         put("ttftSamples", ttftSamples)
@@ -475,6 +484,7 @@ data class GatewayStats(
             promptTokens = obj.optLong("promptTokens", 0L),
             completionTokens = obj.optLong("completionTokens", 0L),
             cachedTokens = obj.optLong("cachedTokens", 0L),
+            cacheUnknownPromptTokens = obj.optLong("cacheUnknownPromptTokens", 0L),
             totalDurationMs = obj.optLong("totalDurationMs", 0L),
             totalTtftMs = obj.optLong("totalTtftMs", 0L),
             ttftSamples = obj.optLong("ttftSamples", 0L),
