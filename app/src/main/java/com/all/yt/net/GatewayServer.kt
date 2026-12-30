@@ -34,6 +34,7 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 class GatewayServer(
@@ -796,7 +797,31 @@ class GatewayServer(
         }
     }
 
+    /** 正在处理中的对话请求数：停止网关时有未完成请求就不清零概览。 */
+    private val inFlightChats = AtomicInteger(0)
+
+    /** 当前是否有未完成的对话请求（用于停止网关时判断是否允许清零下一轮概览）。 */
+    fun hasInFlightRequests(): Boolean = inFlightChats.get() > 0
+
     private fun executeChat(
+        channel: String,
+        model: ModelInfo,
+        request: ChatRequest,
+        endpoint: String,
+        stream: Boolean,
+        startedAt: Long,
+        socket: Socket? = null,
+        onDelta: (ChatDelta) -> Unit,
+    ): ChatResult {
+        inFlightChats.incrementAndGet()
+        try {
+            return executeChatInternal(channel, model, request, endpoint, stream, startedAt, socket, onDelta)
+        } finally {
+            inFlightChats.decrementAndGet()
+        }
+    }
+
+    private fun executeChatInternal(
         channel: String,
         model: ModelInfo,
         request: ChatRequest,

@@ -76,6 +76,12 @@ class AppRepository private constructor() {
 
     private val startupQuotaRefreshStarted = AtomicBoolean(false)
     private val tokenMaintenanceStarted = AtomicBoolean(false)
+    /** 启动后等待首次请求才执行概览清零（避免启动网关但未消耗时把上一轮概览清掉）。 */
+    private val statsResetPending = AtomicBoolean(false)
+    /** 本轮启动后是否已产生过请求。 */
+    private val statsSessionHadRequest = AtomicBoolean(false)
+    /** 本轮启动时刻，用于懒清零时写入 startedAt。 */
+    private val statsSessionStartedAt = AtomicLong(0L)
     private val dataGeneration = AtomicLong(0)
     /** 账号表待写标记：用于合并连续的整表写入。 */
     private val accountsDirty = AtomicBoolean(false)
@@ -415,6 +421,14 @@ class AppRepository private constructor() {
     }
 
     fun recordStats(ok: Boolean, usage: TokenUsage, durationMs: Long, ttftMs: Long) {
+        // 懒重置：启动后第一条请求才清零重计（启动后未产生任何请求/消耗时保留上一轮概览）。
+        statsSessionHadRequest.set(true)
+        if (statsResetPending.compareAndSet(true, false)) {
+            _stats.value = GatewayStats(
+                startedAt = statsSessionStartedAt.get().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                sessionClosed = false,
+            )
+        }
         _stats.update { s ->
             s.copy(
                 totalRequests = s.totalRequests + 1,
@@ -426,9 +440,70 @@ class AppRepository private constructor() {
                 totalDurationMs = s.totalDurationMs + max(0L, durationMs),
                 totalTtftMs = s.totalTtftMs + if (ttftMs > 0) ttftMs else 0,
                 ttftSamples = s.ttftSamples + if (ttftMs > 0) 1 else 0,
+                // 有新请求计入后，本次会话不再是「可清零」状态。
+                sessionClosed = false,
             )
         }
         persistStats()
+    }
+
+    /** 启动网关时调用：标记本轮会话，首次请求到达时才清零概览并重计。 */
+    fun beginStatsSession() {
+        statsSessionHadRequest.set(false)
+        statsResetPending.set(true)
+        statsSessionStartedAt.set(System.currentTimeMillis())
+        captureQuotaBaseline()
+    }
+
+    /** 本轮启动后是否已经产生过请求（未产生则停止时保留上一轮概览，不清零）。 */
+    fun statsSessionActive(): Boolean = statsSessionHadRequest.get()
+
+    /** 停止网关时结算：记录本次会话时长；clean=true（无未完成请求）才允许下次启动清零。 */
+    fun sealStatsSession(durationMs: Long, clean: Boolean = true) {
+        _stats.update { s ->
+            s.copy(
+                sessionDurationMs = durationMs.coerceAtLeast(0L),
+                sessionClosed = clean,
+            )
+        }
+        persistStats()
+    }
+
+    /** 停止网关后刷新额度并写入本次会话消耗（amount = 停止前余额 - 停止后余额，按渠道汇总）。 */
+    fun settleQuotaConsumed(consumed: List<QuotaConsumed>) {
+        _stats.update { s ->
+            s.copy(
+                quotaConsumed = consumed.filter { it.amount > 0.0 },
+                quotaSettled = true,
+                // 已结算仍视为干净会话；有新请求时 recordStats 会重新置 false。
+                sessionClosed = true,
+            )
+        }
+        persistStats()
+    }
+
+    /** 停止后无法完成额度结算（无基准或拉取失败）：保留数据，下次启动不自动清零。 */
+    fun markSessionUnsettled() {
+        _stats.update { s -> s.copy(quotaSettled = false, sessionClosed = false) }
+        persistStats()
+    }
+
+    /** 本轮启动后未产生请求时丢弃额度基准（保留上一轮概览不动）。 */
+    fun discardQuotaBaseline() {
+        quotaBaseline.clear()
+    }
+
+    /** 会话开始时的各账号额度基准：accountId -> (channel, quotaValue)。 */
+    private val quotaBaseline = ConcurrentHashMap<String, Pair<String, Double>>()
+
+    /** 网关启动时捕获额度基准，供停止后作差计算本次会话消耗。 */
+    fun captureQuotaBaseline() {
+        quotaBaseline.clear()
+        _accounts.value.forEach { acc ->
+            if (!acc.disabled && acc.quotaUpdatedAt > 0L && acc.quotaValue >= 0.0) {
+                quotaBaseline[acc.id] = acc.channel to acc.quotaValue
+            }
+        }
     }
 
     fun setGatewayState(running: Boolean, port: Int, error: String = "") {
@@ -1247,6 +1322,66 @@ class AppRepository private constructor() {
             throw e
         } catch (e: Throwable) {
             Result.failure(e)
+        }
+    }
+
+    /**
+     * 停止网关后的额度结算：
+     * 用停止前各账号的余额快照与停止后重新拉取的余额作差，按渠道汇总消耗额度并写入 stats。
+     * 拿不到任一账号的新余额时不覆盖旧消耗（quotaSettled 保持 false，下次启动不自动清零）。
+     */
+    fun scheduleQuotaSettlementAfterStop() {
+        val generation = dataGeneration.get()
+        // 取启动时捕获的额度基准（不再拿停止前的最新余额当基准，避免已刷新的账号重复扣除）。
+        val before = HashMap<String, Pair<String, Double>>()
+        quotaBaseline.forEach { (id, pair) -> before[id] = pair }
+        quotaBaseline.clear()
+        if (before.isEmpty()) {
+            // 无额度基准（账号从未刷过额度）：无法归因消耗，不阻塞下次启动清零。
+            settleQuotaConsumed(emptyList())
+            return
+        }
+        scope.launch {
+            val consumed = LinkedHashMap<String, QuotaConsumed>()
+            var fetchedAny = false
+            for ((id, pair) in before) {
+                if (dataGeneration.get() != generation) return@launch
+                val current = accountById(id) ?: continue
+                val snapshot = try {
+                    val fresh = ensureFreshToken(current) ?: continue
+                    ChannelApi.fetchQuotaSnapshot(fresh)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                fetchedAny = true
+                val now = System.currentTimeMillis()
+                updateAccount(id) {
+                    it.copy(quotaText = snapshot.text, quotaValue = snapshot.amount, quotaUpdatedAt = now)
+                }
+                val delta = (pair.second - snapshot.amount).coerceAtLeast(0.0)
+                if (delta > 0.0) {
+                    val (channel, _) = pair
+                    val unit = snapshot.unit.ifBlank { "credits" }
+                    val prev = consumed[channel]
+                    consumed[channel] = if (prev == null) {
+                        QuotaConsumed(channel, delta, unit)
+                    } else prev.copy(amount = prev.amount + delta)
+                }
+            }
+            if (dataGeneration.get() != generation) return@launch
+            if (!fetchedAny) {
+                markSessionUnsettled()
+                return@launch
+            }
+            settleQuotaConsumed(consumed.values.toList())
+            addOperationLog(
+                "/operations/accounts/quota-settle",
+                "停止网关后结算消耗：${consumed.size} 个渠道",
+                ok = true,
+                error = "",
+            )
         }
     }
 

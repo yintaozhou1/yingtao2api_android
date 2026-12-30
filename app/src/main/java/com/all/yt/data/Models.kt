@@ -408,6 +408,12 @@ data class GatewayLog(
     }
 }
 
+data class QuotaConsumed(
+    val channel: String,
+    val amount: Double,
+    val unit: String,
+)
+
 data class GatewayStats(
     val startedAt: Long = System.currentTimeMillis(),
     val totalRequests: Long = 0L,
@@ -419,11 +425,22 @@ data class GatewayStats(
     val totalDurationMs: Long = 0L,
     val totalTtftMs: Long = 0L,
     val ttftSamples: Long = 0L,
+    /** 本次/上次网关会话按渠道统计的消耗额度（停止网关时结算写入）。 */
+    val quotaConsumed: List<QuotaConsumed> = emptyList(),
+    /** 停止网关时结算的本次会话时长（运行中由 startedAt 实时计算）。 */
+    val sessionDurationMs: Long = 0L,
+    /** 本次会话消耗额度是否已结算（停止网关后刷新额度成功写入为 true）。 */
+    val quotaSettled: Boolean = false,
+    /** 上一轮会话是否干净结束（停止时无未完成请求且额度已结算）；下次启动据此决定是否清零。 */
+    val sessionClosed: Boolean = true,
 ) {
     val successRate: Double
         get() = if (totalRequests <= 0) 0.0 else successRequests.toDouble() / totalRequests
     val avgTtftMs: Long
         get() = if (ttftSamples <= 0) 0L else totalTtftMs / ttftSamples
+    /** 缓存命中率：缓存命中 token / 输入 token（无输入时为 0）。 */
+    val cacheHitRate: Double
+        get() = if (promptTokens <= 0) 0.0 else cachedTokens.toDouble() / promptTokens.toDouble()
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("startedAt", startedAt)
@@ -436,6 +453,17 @@ data class GatewayStats(
         put("totalDurationMs", totalDurationMs)
         put("totalTtftMs", totalTtftMs)
         put("ttftSamples", ttftSamples)
+        put("sessionDurationMs", sessionDurationMs)
+        put("quotaSettled", quotaSettled)
+        put("sessionClosed", sessionClosed)
+        put(
+            "quotaConsumed",
+            JSONArray().apply {
+                quotaConsumed.forEach { q ->
+                    put(JSONObject().put("channel", q.channel).put("amount", q.amount).put("unit", q.unit))
+                }
+            },
+        )
     }
 
     companion object {
@@ -450,6 +478,21 @@ data class GatewayStats(
             totalDurationMs = obj.optLong("totalDurationMs", 0L),
             totalTtftMs = obj.optLong("totalTtftMs", 0L),
             ttftSamples = obj.optLong("ttftSamples", 0L),
+            sessionDurationMs = obj.optLong("sessionDurationMs", 0L),
+            quotaSettled = obj.optBoolean("quotaSettled", false),
+            sessionClosed = obj.optBoolean("sessionClosed", true),
+            quotaConsumed = obj.optJSONArray("quotaConsumed")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val item = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val channel = item.optString("channel")
+                    if (channel.isBlank()) return@mapNotNull null
+                    QuotaConsumed(
+                        channel = channel,
+                        amount = item.optDouble("amount", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                        unit = item.optString("unit").ifBlank { "credits" },
+                    )
+                }
+            }.orEmpty(),
         )
     }
 }

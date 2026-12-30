@@ -17,6 +17,8 @@ import com.all.yt.data.Account
 import com.all.yt.data.AppSettings
 import com.all.yt.data.GatewayStats
 import com.all.yt.data.ModelInfo
+import com.all.yt.data.summarizeQuotaConsumed
+import com.all.yt.net.ChannelApi
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.glass.GlassEmphasis
@@ -63,6 +65,9 @@ fun HomeScreen(
         models.count { it.channel in activeChannels && it.enabled }
     }
     val activeAccounts = remember(accounts) { accounts.count { !it.needsRelogin && !it.disabled } }
+    val quotaDisplay = remember(stats.quotaConsumed) {
+        summarizeQuotaConsumed(stats.quotaConsumed) { amount, unit -> ChannelApi.formatQuota(amount, unit) }
+    }
     val palette = LocalCherryPalette.current
     var portDialogVisible by remember { mutableStateOf(false) }
     var portInput by remember { mutableStateOf(TextFieldValue(settings.gatewayPort.toString())) }
@@ -126,7 +131,7 @@ fun HomeScreen(
                 columns = 2,
                 modifier = Modifier.fillMaxWidth(),
                 cells = listOf(
-                    { GatewayUptimeTile(running = running, startedAt = startedAt) },
+                    { GatewayUptimeTile(running = running, startedAt = startedAt, sessionDurationMs = stats.sessionDurationMs) },
                     {
                         MetricTile(
                             label = "成功率",
@@ -138,17 +143,17 @@ fun HomeScreen(
                     },
                     {
                         MetricTile(
-                            label = "平均首字延迟",
-                            value = if (stats.avgTtftMs > 0) formatMs(stats.avgTtftMs) else "—",
-                            caption = "${stats.ttftSamples} 个样本",
-                            icon = "hourglass",
+                            label = "消耗额度",
+                            value = quotaDisplay.value,
+                            caption = quotaDisplay.caption,
+                            icon = "creditcard",
                         )
                     },
                     {
                         MetricTile(
                             label = "Token 总量",
                             value = formatNumber(stats.promptTokens + stats.completionTokens),
-                            caption = "输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)}",
+                            caption = "输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)} · 缓存命中 ${formatPercent(stats.cacheHitRate)}",
                             icon = "number",
                         )
                     },
@@ -324,7 +329,7 @@ fun HomeScreen(
 
 /** 运行时长指标格：计时只在本网格内部自更新，不触发整页重组。 */
 @Composable
-private fun GatewayUptimeTile(running: Boolean, startedAt: Long) {
+private fun GatewayUptimeTile(running: Boolean, startedAt: Long, sessionDurationMs: Long) {
     val uptime by produceState(gatewayUptime(running, startedAt), running, startedAt) {
         value = gatewayUptime(running, startedAt)
         while (running && startedAt > 0) {
@@ -332,10 +337,12 @@ private fun GatewayUptimeTile(running: Boolean, startedAt: Long) {
             value = gatewayUptime(running, startedAt)
         }
     }
+    // 停止后保留上一次会话的运行时长，不再归零。
+    val displayMs = if (running) uptime else sessionDurationMs
     MetricTile(
         label = "本次运行时长",
-        value = formatDuration(if (running) uptime else 0L),
-        caption = if (running) "本次已运行" else "启动后开始计时",
+        value = formatDuration(displayMs),
+        caption = if (running) "本次已运行" else if (sessionDurationMs > 0L) "上次运行" else "启动后开始计时",
         icon = "clock",
     )
 }

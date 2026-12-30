@@ -93,6 +93,9 @@ class GatewayService : Service() {
     private fun startGateway(): Boolean {
         if (server?.isRunning() == true) return true
         val settings = repo.settings.value
+        // 启动时只登记本轮会话与额度基准：真正清零概览要等到本轮产生第一条请求，
+        // 避免「启动网关但未消耗」时把上一轮概览清掉。
+        repo.beginStatsSession()
         val instance = GatewayServer(repo, settings.gatewayPort) { running, port, error ->
             repo.setGatewayState(running, port, error)
             if (running) {
@@ -141,10 +144,26 @@ class GatewayService : Service() {
     private fun stopGateway(clearError: Boolean = true) {
         startupJob?.cancel()
         startupJob = null
-        server?.stop()
+        val activeServer = server
+        val wasRunning = activeServer?.isRunning() == true
+        // 停止前先判断是否有未完成请求：有则不清零概览，只记录会话时长。
+        val hadInFlight = activeServer?.hasInFlightRequests() == true
+        val sessionDuration = repo.gatewayStartedAt.value.takeIf { it > 0L }
+            ?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) } ?: 0L
+        activeServer?.stop()
         server = null
         overlay?.hide()
         if (clearError) repo.setGatewayState(false, 0, "")
+        if (!wasRunning) return
+        // 本轮启动后未产生任何请求（未消耗）：保留上一轮概览与运行时长不动，丢弃额度基准。
+        if (!repo.statsSessionActive()) {
+            repo.discardQuotaBaseline()
+            return
+        }
+        // 停止后：保留概览数据；若停止时无未完成请求则标记干净，供下次启动清零；
+        // 并刷新额度、把本次消耗额度写入概览。
+        repo.sealStatsSession(sessionDuration, clean = !hadInFlight)
+        if (!hadInFlight) repo.scheduleQuotaSettlementAfterStop() else repo.markSessionUnsettled()
     }
 
     private fun createChannel() {
