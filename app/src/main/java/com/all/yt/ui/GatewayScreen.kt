@@ -7,6 +7,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.ui.res.painterResource
 import androidx.compose.runtime.*
@@ -420,6 +422,13 @@ private fun AccountDetailSheet(
         onDismissRequest = onDismiss,
         title = account.displayLabel,
     ) {
+        // 内容超过 sheet 可视高度时（需重登提示变长、按钮较多）必须可滚动，
+        // 否则底部「删除账号」会被裁掉。
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        ) {
         GlasmioGroupedList {
             GlasmioListRow(title = "渠道", detail = channel?.displayName ?: account.channel, systemName = "square.stack", showTopSeparator = false)
             GlasmioListRow(title = "UID", detail = account.userId.ifBlank { "—" }, systemName = "number", trailing = {
@@ -534,5 +543,6 @@ private fun AccountDetailSheet(
             Text("删除账号")
         }
         Spacer(Modifier.height(24.dp))
+        }
     }
 }
