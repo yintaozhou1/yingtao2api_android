@@ -888,8 +888,42 @@ object TraeApi {
         idleTimeoutMs: Int = timeoutMs,
     ): ChatResult {
         // 2026-12-23 起 llm_utils_chat 被端点级 403 access_rejected 拒绝；优先走官方 3.4.44 的 v5 通道。
+        // 2026-12-29 起 v5/generate 也会对部分账号返回 403 + 4011 access_rejected [U002]（
+        // magpie-community/plugins#2998、dsh-connect-trae#170）；此时回退官方 3.4.46 的
+        // create_agent_task（TraeV3），并在 1 小时内让该账号优先走 v3。
+        val preferV3 = TraeV3.isV3Preferred(account.id, model.modelId)
+        var v3Tried = false
+        if (preferV3) {
+            v3Tried = true
+            val v3 = TraeV3.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+            if (v3 != null) {
+                if (v3.ok) return v3
+                // v3 对本次请求本身拒绝（如 4001 模型不支持、400 超长）：直接返回，别把请求再打一遍 v5。
+                if (v3.statusCode != 401 && v3.statusCode != 429) return v3
+                TraeV3.clearV3Preferred(account.id, model.modelId)
+            }
+        }
         val v5 = TraeV5.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
-        if (v5 != null) return v5
+        if (v5 != null) {
+            if (v5.ok) return v5
+            val rejected = v5.statusCode == 429 && (v5.error.contains("4011") || v5.error.contains("access_rejected"))
+            if (rejected && !v3Tried) {
+                val v3 = TraeV3.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+                if (v3 != null) {
+                    if (v3.ok) {
+                        TraeV3.markV3Preferred(account.id, model.modelId)
+                        return v3
+                    }
+                    // v5 被端点拒绝且 v3 也失败：v3 的报错更贴近真实原因（如 4001 模型不支持、4011 账号级拒绝）。
+                    if (v3.statusCode != 404) return v3
+                }
+            }
+            return v5
+        }
+        if (!v3Tried) {
+            val v3 = TraeV3.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+            if (v3 != null) return v3
+        }
         return chatLegacy(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
     }
 
