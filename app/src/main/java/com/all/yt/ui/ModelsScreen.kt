@@ -1,13 +1,27 @@
 package com.all.yt.ui
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Text
@@ -15,17 +29,24 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.all.yt.data.Account
 import com.all.yt.data.Channel
 import com.all.yt.data.ModelInfo
@@ -33,6 +54,7 @@ import com.all.yt.net.ModelProbeResult
 import io.github.neoruaa.glasmio.core.GlasmioTheme
 import io.github.neoruaa.glasmio.core.IosTypography
 import io.github.neoruaa.glasmio.core.LocalGlasmioShapes
+import io.github.neoruaa.glasmio.core.segmentedControlBackground
 import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.*
 import kotlinx.coroutines.launch
@@ -93,6 +115,8 @@ internal fun ModelsScreen(
         accounts.filter { !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank() }.groupBy { it.channel }
     }
     var expandedChannels by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    // 每个渠道各自的模型搜索关键词（不持久化，仅当前页面会话）。
+    val modelQueries = remember { mutableStateMapOf<String, String>() }
     val cardShape = LocalGlasmioShapes.current.medium
     val square = CornerSize(0.dp)
     val firstShape = remember(cardShape) { cardShape.copy(bottomStart = square, bottomEnd = square) }
@@ -121,6 +145,8 @@ internal fun ModelsScreen(
             val channelModels = modelsByChannel[channel.id].orEmpty()
             val hasActiveAccount = !activeAccountsByChannel[channel.id].isNullOrEmpty()
             val expanded = channel.id in expandedChannels && channelModels.isNotEmpty()
+            val query = modelQueries[channel.id].orEmpty()
+            val filteredModels = filterModelsByQuery(channelModels, query)
             item(key = "group:${channel.id}") {
                 val background = GlasmioTheme.colors.elevatedBackground
                 Column(
@@ -158,7 +184,11 @@ internal fun ModelsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${channelModels.size} 个模型 · 已选 ${channelModels.count { it.enabled }} 个",
+                                text = if (query.isNotBlank()) {
+                                    "${filteredModels.size} 个匹配 / ${channelModels.size} 个 · 已选 ${channelModels.count { it.enabled }} 个"
+                                } else {
+                                    "${channelModels.size} 个模型 · 已选 ${channelModels.count { it.enabled }} 个"
+                                },
                                 style = IosTypography.footnote,
                                 color = GlasmioTheme.colors.secondaryContent,
                                 maxLines = 1,
@@ -205,17 +235,22 @@ internal fun ModelsScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             GlasmioButton(
                                 onClick = { onSelectAll(channel.id, true) },
-                                modifier = Modifier.weight(1f),
                                 size = GlasmioButtonSize.Small,
                             ) { Text("全选") }
                             GlasmioButton(
                                 onClick = { onInvert(channel.id) },
-                                modifier = Modifier.weight(1f),
                                 size = GlasmioButtonSize.Small,
                             ) { Text("反选") }
+                            ModelSearchField(
+                                query = query,
+                                onQueryChange = { modelQueries[channel.id] = it },
+                                placeholder = "搜索模型",
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
@@ -223,8 +258,24 @@ internal fun ModelsScreen(
             if (expanded) {
                 // 模型行属于外层 LazyColumn；渠道展开不预先组合/测量整个目录。
                 // animateItem 让新增的模型行淡入并从上方滑入，收起时淡出回位。
+                if (filteredModels.isEmpty()) {
+                    item(key = "empty:${channel.id}") {
+                        Text(
+                            text = "没有匹配「$query」的模型",
+                            style = IosTypography.footnote,
+                            color = GlasmioTheme.colors.secondaryContent,
+                            modifier = Modifier
+                                .animateItem(
+                                    fadeInSpec = spring(dampingRatio = 0.9f, stiffness = 480f),
+                                    fadeOutSpec = spring(dampingRatio = 0.96f, stiffness = 560f),
+                                )
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                        )
+                    }
+                }
                 itemsIndexed(
-                    channelModels,
+                    filteredModels,
                     key = { _, model -> "model:${model.key}" },
                 ) { index, model ->
                     val subtitle = remember(model) {
@@ -236,7 +287,7 @@ internal fun ModelsScreen(
                         }
                     }
                     val background = GlasmioTheme.colors.elevatedBackground
-                    val shape = if (index == channelModels.lastIndex) lastShape else RectangleShape
+                    val shape = if (index == filteredModels.lastIndex) lastShape else RectangleShape
                     GlasmioGroupedList(
                         modifier = Modifier
                             .animateItem(
@@ -306,6 +357,93 @@ internal fun ModelsScreen(
             }
         }
     }
+}
+
+/**
+ * 模型搜索框：胶囊形输入框 + 放大镜 + 清除按钮，高度与全选/反选按钮（28dp）对齐。
+ * 聚焦时边框/底色微微亮起，带清空按钮淡入动画。
+ */
+@Composable
+private fun ModelSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = GlasmioTheme.colors
+    var focused by remember { mutableStateOf(false) }
+    val pill = remember { RoundedCornerShape(50) }
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) colors.accent.copy(alpha = 0.55f) else colors.separator,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 520f),
+        label = "modelSearchBorder",
+    )
+    val focusRequester = remember { FocusRequester() }
+    BasicTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        modifier = modifier
+            .height(GlasmioButtonDefaults.SmallHeight)
+            .focusRequester(focusRequester)
+            .onFocusChanged { focused = it.isFocused }
+            .semantics { contentDescription = "搜索模型" },
+        singleLine = true,
+        textStyle = IosTypography.subheadline.copy(color = colors.content),
+        cursorBrush = SolidColor(colors.accent),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focusRequester.requestFocus() }),
+        decorationBox = { inner ->
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .clip(pill)
+                    .background(colors.segmentedControlBackground)
+                    .border(1.dp, borderColor, pill)
+                    .padding(start = 9.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SfIcon(
+                    systemName = "magnifyingglass",
+                    contentDescription = null,
+                    size = 14.dp,
+                    tint = colors.secondaryContent,
+                )
+                Spacer(Modifier.width(5.dp))
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = IosTypography.subheadline,
+                            color = colors.tertiaryContent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    inner()
+                }
+                AnimatedVisibility(
+                    visible = query.isNotEmpty(),
+                    enter = fadeIn(animationSpec = tween(140)) + scaleIn(animationSpec = tween(140), initialScale = 0.6f),
+                    exit = fadeOut(animationSpec = tween(120)) + scaleOut(animationSpec = tween(120), targetScale = 0.6f),
+                ) {
+                    Box(
+                        Modifier
+                            .size(24.dp)
+                            .clip(pill)
+                            .clickable(role = Role.Button, onClickLabel = "清空搜索") { onQueryChange("") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SfIcon(
+                            systemName = "xmark.circle.fill",
+                            contentDescription = "清空搜索",
+                            size = 15.dp,
+                            tint = colors.secondaryContent,
+                        )
+                    }
+                }
+            }
+        },
+    )
 }
 
 private fun ModelProbeResult.detailText(): String = when (this) {
