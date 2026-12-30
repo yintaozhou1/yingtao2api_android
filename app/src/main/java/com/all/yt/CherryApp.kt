@@ -27,6 +27,7 @@ class CherryApp : Application() {
                 TraeV5.init(this@CherryApp)
                 _startup.value = Startup.Ready
                 repo.scheduleStartupQuotaRefresh()
+                repo.startTokenMaintenance()
             } catch (e: Exception) {
                 Log.e("CherryApp", "本地数据初始化失败", e)
                 _startup.value = Startup.Failed

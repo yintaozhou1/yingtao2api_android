@@ -833,76 +833,96 @@ class GatewayServer(
                 // 刷新不出可用 token：不占对话尝试预算，直接跳下一个候选。
                 continue
             }
-            triedIds.add(account.id)
+            val usableAccount: com.all.yt.data.Account = account
+            triedIds.add(usableAccount.id)
             attempts++
             var attemptEmitted = false
             var firstByteSent = false
-            val attempt = try {
-                runBlocking {
-                    ChannelApi.chat(account, model, request, timeoutMs, { delta ->
-                        if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
-                            attemptEmitted = true
-                        }
-                        // 非流式请求的增量只在网关内部聚合，不向客户端发送；
-                        // 因此非流式即使收到半截内容后失败，也可以安全丢弃并切号重试。
-                        if (stream) {
-                            if (!clientSocketAlive(socket)) throw ClientDisconnectedException()
-                            try {
-                                onDelta(delta)
-                            } catch (e: ClientDisconnectedException) {
-                                throw e
-                            } catch (e: IOException) {
-                                throw ClientDisconnectedException()
+            var activeAccount: com.all.yt.data.Account = usableAccount
+            var attempt: ChatResult = ChatResult(ok = false, error = "no attempt", statusCode = 502, channel = channel, model = model.modelId)
+            // 401 时先用 refresh_token 强制续期并重试一次（不消耗切换账号预算）；
+            // 续期被拒（refresh_token 失效）才标需重登，避免 access token 过期被误判成需重新登录。
+            for (tokenTry in 0..1) {
+                attemptEmitted = false
+                firstByteSent = false
+                attempt = try {
+                    runBlocking {
+                        ChannelApi.chat(activeAccount, model, request, timeoutMs, { delta ->
+                            if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
+                                attemptEmitted = true
                             }
-                            firstByteSent = true
-                        }
-                    }, idleTimeoutMs)
+                            // 非流式请求的增量只在网关内部聚合，不向客户端发送；
+                            // 因此非流式即使收到半截内容后失败，也可以安全丢弃并切号重试。
+                            if (stream) {
+                                if (!clientSocketAlive(socket)) throw ClientDisconnectedException()
+                                try {
+                                    onDelta(delta)
+                                } catch (e: ClientDisconnectedException) {
+                                    throw e
+                                } catch (e: IOException) {
+                                    throw ClientDisconnectedException()
+                                }
+                                firstByteSent = true
+                            }
+                        }, idleTimeoutMs)
+                    }
+                } catch (e: ClientDisconnectedException) {
+                    return ChatResult(
+                        ok = false,
+                        error = "client disconnected",
+                        statusCode = 499,
+                        channel = channel,
+                        model = model.modelId,
+                        accountId = activeAccount.id,
+                        durationMs = System.currentTimeMillis() - startedAt,
+                    ).also { recordRequest(endpoint, model.key, it, stream, false, startedAt) }
+                } catch (e: ApiException) {
+                    ChatResult(
+                        ok = false,
+                        error = Http.extractErrorMessage(e.responseBody).takeIf { it.isNotBlank() } ?: (e.message ?: "upstream HTTP ${e.statusCode}"),
+                        statusCode = OpenAiSseAccumulator.classifyUpstreamFailure(
+                            runCatching { JSONObject(e.responseBody).opt("code") }.getOrNull(),
+                            e.responseBody,
+                            e.statusCode,
+                        ),
+                        retryAfterMs = e.retryAfterMs,
+                        channel = channel,
+                        model = model.modelId,
+                        accountId = activeAccount.id,
+                        durationMs = System.currentTimeMillis() - startedAt,
+                    )
+                } catch (e: Throwable) {
+                    val isTimeout = e is java.net.SocketTimeoutException
+                    ChatResult(
+                        ok = false,
+                        error = e.message?.take(300) ?: if (isTimeout) "上游响应超时" else "transport error",
+                        statusCode = if (isTimeout) 504 else 502,
+                        channel = channel,
+                        model = model.modelId,
+                        accountId = activeAccount.id,
+                        durationMs = System.currentTimeMillis() - startedAt,
+                    )
                 }
-            } catch (e: ClientDisconnectedException) {
-                return ChatResult(
-                    ok = false,
-                    error = "client disconnected",
-                    statusCode = 499,
-                    channel = channel,
-                    model = model.modelId,
-                    accountId = account.id,
-                    durationMs = System.currentTimeMillis() - startedAt,
-                ).also { recordRequest(endpoint, model.key, it, stream, false, startedAt) }
-            } catch (e: ApiException) {
-                ChatResult(
-                    ok = false,
-                    error = Http.extractErrorMessage(e.responseBody).takeIf { it.isNotBlank() } ?: (e.message ?: "upstream HTTP ${e.statusCode}"),
-                    statusCode = OpenAiSseAccumulator.classifyUpstreamFailure(
-                        runCatching { JSONObject(e.responseBody).opt("code") }.getOrNull(),
-                        e.responseBody,
-                        e.statusCode,
-                    ),
-                    retryAfterMs = e.retryAfterMs,
-                    channel = channel,
-                    model = model.modelId,
-                    accountId = account.id,
-                    durationMs = System.currentTimeMillis() - startedAt,
-                )
-            } catch (e: Throwable) {
-                val isTimeout = e is java.net.SocketTimeoutException
-                ChatResult(
-                    ok = false,
-                    error = e.message?.take(300) ?: if (isTimeout) "上游响应超时" else "transport error",
-                    statusCode = if (isTimeout) 504 else 502,
-                    channel = channel,
-                    model = model.modelId,
-                    accountId = account.id,
-                    durationMs = System.currentTimeMillis() - startedAt,
-                )
+                if (attempt.ok || attempt.statusCode != 401 || tokenTry == 1 || attemptEmitted) break
+                // 401 且尚未向客户端输出：强制续期一次再重试，续期失败则退出由下面健康标记处理。
+                val refreshed = try {
+                    runBlocking { repo.refreshAfterUnauthorized(activeAccount.id, activeAccount.accessToken) }
+                } catch (e: Throwable) {
+                    null
+                }
+                if (refreshed == null || refreshed.needsRelogin || refreshed.accessToken.isBlank()) break
+                activeAccount = refreshed
+                firstByteSent = false
             }
+
             last = attempt
             if (attempt.ok) {
                 // 成功后才提交粘性：后备账号成功会把该会话绑定迁移到真正健康的账号。
-                repo.clearCooldownsForAccount(account.id)
-                repo.commitStickyAccount(channel, request.sessionKey, account.id)
-                repo.recordUsage(account.id)
+                repo.clearCooldownsForAccount(activeAccount.id)
+                repo.commitStickyAccount(channel, request.sessionKey, activeAccount.id)
+                repo.recordUsage(activeAccount.id)
                 val finalResult = attempt.copy(
-                    accountId = account.id,
+                    accountId = activeAccount.id,
                     text = if (stream) attempt.text else attempt.text,
                     durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt),
                 )
@@ -911,19 +931,20 @@ class GatewayServer(
             }
 
             // 健康标记放在「是否已向客户端输出」判断之前：即使流已中止，也要把坏号标记/冷却，
-            // 否则下一个请求粘性表仍把它选回来。
-            applyAccountFailureHealth(account, model.modelId, attempt, firstByteSent)
+            // 否则下一个请求粘性表仍把它选回来。401 时已先强制续期重试过一次，
+            // 此处仍为 401 说明续期后的 token 也被拒（refresh_token 失效），才标需重登。
+            applyAccountFailureHealth(activeAccount, model.modelId, attempt, firstByteSent)
 
             // 已向客户端流式输出过内容后不换账号重放（避免两段不同回复拼在一起）。
             if (stream && attemptEmitted) {
-                val failed = attempt.copy(accountId = account.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
+                val failed = attempt.copy(accountId = activeAccount.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
                 recordRequest(endpoint, model.key, failed, stream, false, startedAt)
                 return failed
             }
 
             // 纯请求格式错误（与账号无关）不盲目轮换烧号：参数错误、prompt 超长、code 11128。
             if (isRequestLevelError(attempt)) {
-                val failed = attempt.copy(accountId = account.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
+                val failed = attempt.copy(accountId = activeAccount.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
                 recordRequest(endpoint, model.key, failed, stream, false, startedAt)
                 return failed
             }
@@ -954,9 +975,16 @@ class GatewayServer(
         val lower = err.lowercase()
         when (attempt.statusCode) {
             401 -> {
-                // 401 确认当前 access token 被拒：标记需重登（仅当 token 未变）并踢出候选。
-                repo.markNeedsReloginIfToken(account.id, account.accessToken)
-                repo.invalidateStickyAccount(account.id)
+                // 401 且强制续期后仍被拒：只有 refresh_token 被拒（或本机无 refresh_token）
+                // 已在仓库里置为 needsRelogin 时才标需重登；瞬时网络失败导致的续期失败不标死，只短冷却。
+                val latest = repo.accountById(account.id)
+                if (latest != null && latest.needsRelogin) {
+                    repo.markNeedsReloginIfToken(account.id, account.accessToken)
+                    repo.invalidateStickyAccount(account.id)
+                } else {
+                    repo.coolDownAccount(account.id, modelId, attempt.retryAfterMs ?: 30_000L)
+                    repo.invalidateStickyAccount(account.id)
+                }
             }
             403 -> {
                 // 403 区分凭证失效与内容安全/端点拒绝（如 11140 安全策略、access_rejected）。

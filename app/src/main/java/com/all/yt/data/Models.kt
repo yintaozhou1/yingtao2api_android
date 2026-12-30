@@ -75,6 +75,10 @@ data class Account(
     /** 原始密文仅在解密为空时用于原样写回，避免 Keystore 暂态故障抹掉旧密文。 */
     val accessTokenCipher: String = "",
     val refreshTokenCipher: String = "",
+    /** 最近一次成功续期/登录写入的时间（用于无 expiresAt 的不透明令牌兜底续期）。 */
+    val tokenRefreshedAt: Long = 0L,
+    /** 最近一次自动恢复尝试时间（需重登账号定期回试，避免永久卡死）。 */
+    val reloginCheckedAt: Long = 0L,
 ) {
     val displayLabel: String
         get() = nickname.ifBlank { email.ifBlank { phone.ifBlank { userId.ifBlank { "未命名账号" } } } }
@@ -117,6 +121,8 @@ data class Account(
         put("lastCheckinDelta", lastCheckinDelta)
         put("lastCheckinBefore", lastCheckinBefore)
         put("lastCheckinAfter", lastCheckinAfter)
+        put("tokenRefreshedAt", tokenRefreshedAt)
+        put("reloginCheckedAt", reloginCheckedAt)
     }
 
     companion object {
@@ -145,7 +151,9 @@ data class Account(
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                 lastUsedAt = obj.optLong("lastUsedAt", 0L),
                 disabled = obj.optBoolean("disabled", false),
-                needsRelogin = obj.optBoolean("needsRelogin", false) || (accessRaw.isNotBlank() && access == null),
+                // 密文解密失败（如开机未解锁时 Keystore 不可用）不得直接判死：
+                // 保留原密文，下次读取时重新解密；只有上游明确 401/403 才会置 needsRelogin。
+                needsRelogin = obj.optBoolean("needsRelogin", false),
                 checkinStatus = obj.optString("checkinStatus"),
                 checkinDetail = obj.optString("checkinDetail"),
                 totalCredits = obj.optDouble("totalCredits", 0.0).takeIf { it.isFinite() } ?: 0.0,
@@ -165,8 +173,9 @@ data class Account(
                 lastCheckinAfter = obj.optDouble("lastCheckinAfter", 0.0).takeIf { it.isFinite() } ?: 0.0,
                 accessTokenCipher = accessRaw,
                 refreshTokenCipher = refreshRaw,
-            )
-        }
+                tokenRefreshedAt = obj.optLong("tokenRefreshedAt", 0L),
+                reloginCheckedAt = obj.optLong("reloginCheckedAt", 0L),
+            )        }
     }
 }
 

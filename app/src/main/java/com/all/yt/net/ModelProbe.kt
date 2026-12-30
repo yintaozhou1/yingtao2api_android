@@ -43,6 +43,8 @@ internal data class ProbeAttemptOutcome(
     val result: ModelProbeResult,
     val kind: ProbeFailureKind?,
     val retryAfterMs: Long? = null,
+    /** 本次探测实际使用的账号（401 后已强制续期时为新账号）。 */
+    val account: com.all.yt.data.Account? = null,
 )
 
 private val perDayRegex = Regex("per.?day|daily|每天|今日|当日|每日", RegexOption.IGNORE_CASE)
@@ -107,7 +109,7 @@ internal object ModelProbe {
                 }
                 is ModelProbeResult.Failure -> {
                     tried += result.message
-                    applyProbeFailureHealth(repo, model, candidate, outcome)
+                    applyProbeFailureHealth(repo, model, outcome.account ?: candidate, outcome)
                     if (outcome.kind == ProbeFailureKind.ModelOrRequest) {
                         return@withContext result
                     }
@@ -144,6 +146,7 @@ internal object ModelProbe {
         account: com.all.yt.data.Account,
     ): ProbeAttemptOutcome {
         val perAttemptTimeout = PerAccountTimeoutMs.toLong()
+        var accountAfterRefresh: com.all.yt.data.Account = account
         val outcomeOrNull: ProbeAttemptOutcome? = withTimeoutOrNull(perAttemptTimeout) {
             val ready = repo.ensureFreshToken(account)?.takeIf {
                 !it.disabled && !it.needsRelogin && it.accessToken.isNotBlank()
@@ -174,9 +177,52 @@ internal object ModelProbe {
                 }
                 if (res is ModelProbeResult.Failure) {
                     val kind = capturedKind ?: classifyProbeStatus(extractHttpStatusFromText(res.message), res.message)
-                    ProbeAttemptOutcome(res, kind, capturedRetry)
+                    // 401 且尚未被标记重登：先强制续期一次再探测（与网关一致），
+                    // 避免 access token 过期被误判为「登录态失效」而把好号标死。
+                    if (kind == ProbeFailureKind.Credential && ready.refreshToken.isNotBlank() && !ready.needsRelogin) {
+                        val refreshed = runCatching {
+                            repo.refreshAfterUnauthorized(ready.id, ready.accessToken)
+                        }.getOrNull()
+                        if (refreshed != null && !refreshed.needsRelogin && refreshed.accessToken.isNotBlank()) {
+                            accountAfterRefresh = refreshed
+                            var retryKind: ProbeFailureKind? = null
+                            val retry = measureModelProbe(
+                                SystemClock::elapsedRealtimeNanos,
+                                listOf(refreshed.accessToken, refreshed.refreshToken),
+                            ) { request, onDelta ->
+                                try {
+                                    val chatRes = ChannelApi.chat(refreshed, model, request, perAttemptTimeout.toInt(), onDelta)
+                                    if (!chatRes.ok) {
+                                        val effStatus = OpenAiSseAccumulator.classifyUpstreamFailure(null, chatRes.error, chatRes.statusCode)
+                                        retryKind = classifyProbeStatus(effStatus, chatRes.error)
+                                    }
+                                    chatRes
+                                } catch (e: ApiException) {
+                                    val bodyMsg = runCatching {
+                                        JSONObject(e.responseBody).optString("message").ifBlank { e.responseBody }
+                                    }.getOrDefault(e.responseBody)
+                                    val effStatus = OpenAiSseAccumulator.classifyUpstreamFailure(null, bodyMsg, e.statusCode)
+                                    retryKind = classifyProbeStatus(effStatus, bodyMsg)
+                                    throw e
+                                }
+                            }
+                            if (retry is ModelProbeResult.Success) {
+                                return@withTimeoutOrNull ProbeAttemptOutcome(retry, null, account = refreshed)
+                            }
+                            val retryFailure = retry as? ModelProbeResult.Failure
+                            if (retryFailure != null) {
+                                return@withTimeoutOrNull ProbeAttemptOutcome(
+                                    retryFailure,
+                                    retryKind ?: classifyProbeStatus(extractHttpStatusFromText(retryFailure.message), retryFailure.message),
+                                    capturedRetry,
+                                    account = refreshed,
+                                )
+                            }
+                        }
+                    }
+                    ProbeAttemptOutcome(res, kind, capturedRetry, account = accountAfterRefresh)
                 } else {
-                    ProbeAttemptOutcome(res, null)
+                    ProbeAttemptOutcome(res, null, account = accountAfterRefresh)
                 }
             }
         }
@@ -198,7 +244,14 @@ internal object ModelProbe {
         runCatching {
             when (outcome.kind) {
                 ProbeFailureKind.Credential -> {
-                    repo.markNeedsReloginIfToken(account.id, account.accessToken)
+                    // 401 后已强制续期仍失败：只有仓库已把账号置为 needsRelogin（refresh_token 被拒）才标死；
+                    // 瞬时网络失败导致的续期失败不标死，只短冷却。
+                    val latest = repo.accountById(account.id)
+                    if (latest != null && latest.needsRelogin) {
+                        repo.markNeedsReloginIfToken(account.id, account.accessToken)
+                    } else {
+                        repo.coolDownAccount(account.id, model.modelId, 30_000L)
+                    }
                     repo.invalidateStickyAccount(account.id)
                 }
                 ProbeFailureKind.QuotaOrRateLimit -> {

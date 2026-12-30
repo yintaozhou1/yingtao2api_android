@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -74,6 +75,7 @@ class AppRepository private constructor() {
     val channelActionStatus: StateFlow<Map<String, String>> = _channelActionStatus.asStateFlow()
 
     private val startupQuotaRefreshStarted = AtomicBoolean(false)
+    private val tokenMaintenanceStarted = AtomicBoolean(false)
     private val dataGeneration = AtomicLong(0)
     /** 账号表待写标记：用于合并连续的整表写入。 */
     private val accountsDirty = AtomicBoolean(false)
@@ -127,6 +129,13 @@ class AppRepository private constructor() {
             (0 until accountArr.length()).mapNotNull { i ->
                 runCatching { accountArr.optJSONObject(i)?.let { Account.fromJson(it, secret) } }.getOrNull()
             }.map { healStaleCheckin(it) }
+        }
+        // 旧版本在密文解密失败（如开机未解锁）时会把好号标为 needsRelogin，
+        // 启动时把有 refresh_token 的这类账号的标记时间清零，交给后台续期维护首轮回试。
+        if (_accounts.value.any { it.needsRelogin && it.refreshToken.isNotBlank() }) {
+            _accounts.value = _accounts.value.map {
+                if (it.needsRelogin && it.refreshToken.isNotBlank()) it.copy(reloginCheckedAt = 0L) else it
+            }
         }
         // 旧版本遗留的明文 token 在下一次持久化时迁移为密文。
         if (_accounts.value.any { account ->
@@ -237,8 +246,11 @@ class AppRepository private constructor() {
                 index = current.indexOfFirst { it.channel == account.channel && it.userId == account.userId }
             }
             if (index < 0) {
-                savedId = account.id
-                return@update current + account
+                val inserted = if (account.accessToken.isNotEmpty() && account.tokenRefreshedAt <= 0L) {
+                    account.copy(tokenRefreshedAt = System.currentTimeMillis())
+                } else account
+                savedId = inserted.id
+                return@update current + inserted
             }
             val existing = current[index]
             val incomingQuotaFresh = account.quotaUpdatedAt > 0L &&
@@ -256,6 +268,14 @@ class AppRepository private constructor() {
                 accessTokenCipher = if (account.accessToken.isNotEmpty()) account.accessTokenCipher else existing.accessTokenCipher,
                 refreshTokenCipher = if (account.refreshToken.isNotEmpty()) account.refreshTokenCipher else existing.refreshTokenCipher,
                 expiresAt = if (account.accessToken.isNotEmpty()) account.expiresAt else existing.expiresAt,
+                tokenRefreshedAt = when {
+                    // 只有真正换了 accessToken（续期/重登）才刷新续期时间；重复写入同一 token 不重置。
+                    account.accessToken.isNotEmpty() && account.accessToken != existing.accessToken ->
+                        account.tokenRefreshedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    account.tokenRefreshedAt > existing.tokenRefreshedAt -> account.tokenRefreshedAt
+                    else -> existing.tokenRefreshedAt
+                },
+                reloginCheckedAt = maxOf(account.reloginCheckedAt, existing.reloginCheckedAt),
                 quotaText = if (incomingQuotaFresh) account.quotaText else existing.quotaText,
                 quotaValue = if (incomingQuotaFresh) account.quotaValue else existing.quotaValue,
                 quotaUpdatedAt = if (incomingQuotaFresh) account.quotaUpdatedAt else existing.quotaUpdatedAt,
@@ -557,43 +577,145 @@ class AppRepository private constructor() {
 
     /** 仅当账号当前仍使用失败请求时的同一 token 才标为需重登，避免陈旧失败覆盖新登录态。 */
     fun markNeedsReloginIfToken(accountId: String, accessToken: String) {
+        val now = System.currentTimeMillis()
         updateAccount(accountId) { account ->
-            if (account.accessToken == accessToken) account.copy(needsRelogin = true) else account
+            if (account.accessToken == accessToken) {
+                account.copy(needsRelogin = true, reloginCheckedAt = now)
+            } else account
         }
         invalidateStickyAccount(accountId)
     }
 
-    suspend fun ensureFreshToken(account: Account): Account? {
+    /**
+     * 上游 401 后的强制续期：仅当账号当前 accessToken 仍是失败请求用的那个时才发续期，
+     * 避免并发请求重复刷同一个 refresh_token。续期成功返回新账号，失败返回 null。
+     */
+    suspend fun refreshAfterUnauthorized(accountId: String, failedAccessToken: String): Account? {
+        val latest = accountById(accountId) ?: return null
+        if (latest.accessToken != failedAccessToken) return latest
+        if (latest.refreshToken.isBlank()) return null
+        return ensureFreshToken(latest, force = true, forceForToken = failedAccessToken)
+    }
+
+    /**
+     * 后台续期维护：每 15 分钟扫描一次可续期账号，
+     * 把即将过期/不透明令牌的账号提前续期，并低频回试被标需重登但仍有 refresh_token 的账号。
+     * 只启动一次，进程退出自然结束。
+     */
+    fun startTokenMaintenance() {
+        if (!tokenMaintenanceStarted.compareAndSet(false, true)) return
+        scope.launch {
+            // 启动后先跑一次：立即恢复上次被误标需重登的账号。
+            runTokenMaintenancePass(recoverSuspended = true)
+            while (true) {
+                delay(TOKEN_MAINTENANCE_INTERVAL_MS)
+                runTokenMaintenancePass(recoverSuspended = false)
+            }
+        }
+    }
+
+    private suspend fun runTokenMaintenancePass(recoverSuspended: Boolean) {
+        val generation = dataGeneration.get()
+        val snapshot = _accounts.value.filter {
+            !it.disabled && it.refreshToken.isNotBlank() && (it.accessToken.isNotBlank() || it.accessTokenCipher.isNotBlank())
+        }
+        for (account in snapshot) {
+            if (dataGeneration.get() != generation) return
+            val current = accountById(account.id) ?: continue
+            val now = System.currentTimeMillis()
+            // 启动首轮：对上次被标需重登的账号立即回试一次（修正旧版本误标死）。
+            val forceRecover = recoverSuspended && current.needsRelogin
+            val due = TokenRefreshPolicy.needsRefresh(
+                now = now,
+                accessToken = current.accessToken,
+                refreshToken = current.refreshToken,
+                expiresAt = current.expiresAt,
+                tokenRefreshedAt = current.tokenRefreshedAt,
+            ) || forceRecover || (current.needsRelogin &&
+                now - current.reloginCheckedAt >= TokenRefreshPolicy.RELOGIN_RECOVERY_INTERVAL_MS)
+            if (!due) continue
+            runCatching { ensureFreshToken(current, force = forceRecover) }
+        }
+    }
+
+    /**
+     * 确保拿到可用 token。
+     *
+     * 触发条件（[TokenRefreshPolicy]）：
+     *  - 距 expiresAt 不足 10 分钟，或 token 已过期；
+     *  - 不透明令牌（expiresAt 未知）距上次续期/登录超过 30 分钟；
+     *  - accessToken 为空但 refreshToken 还在；
+     *  - force=true（上游 401 后强制续期重试）；
+     *  - 账号被标为需重登但 refreshToken 还在且超过 30 分钟未回试（自动恢复，避免误标死）。
+     *
+     * 续期成功会清除 needsRelogin 与该账号冷却；只有 refresh_token 被上游 401/403 拒绝时才标需重登。
+     */
+    suspend fun ensureFreshToken(account: Account, force: Boolean = false, forceForToken: String? = null): Account? {
         val id = account.id
         val current = accountById(id) ?: return null
         val now = System.currentTimeMillis()
-        if (current.expiresAt == 0L || current.expiresAt > now + 60_000L) return current
+        val due = TokenRefreshPolicy.needsRefresh(
+            now = now,
+            accessToken = current.accessToken,
+            refreshToken = current.refreshToken,
+            expiresAt = current.expiresAt,
+            tokenRefreshedAt = current.tokenRefreshedAt,
+            force = force && (forceForToken == null || current.accessToken == forceForToken),
+        )
+        val recoverRelogin = current.needsRelogin && current.refreshToken.isNotBlank() &&
+            (force || now - current.reloginCheckedAt >= TokenRefreshPolicy.RELOGIN_RECOVERY_INTERVAL_MS)
+        if (!due && !recoverRelogin) return current
         val lock = refreshLocks.forKey(id)
         return lock.withLock {
             val latest = accountById(id) ?: return@withLock null
             val now2 = System.currentTimeMillis()
-            if (latest.expiresAt == 0L || latest.expiresAt > now2 + 60_000L) return@withLock latest
+            val due2 = TokenRefreshPolicy.needsRefresh(
+                now = now2,
+                accessToken = latest.accessToken,
+                refreshToken = latest.refreshToken,
+                expiresAt = latest.expiresAt,
+                tokenRefreshedAt = latest.tokenRefreshedAt,
+                // 并发 401 场景：另一个请求已经续期换掉了失败 token 时，本次不再重复刷 refresh_token。
+                force = force && (forceForToken == null || latest.accessToken == forceForToken),
+            )
+            val recover2 = latest.needsRelogin && latest.refreshToken.isNotBlank() &&
+                (force || now2 - latest.reloginCheckedAt >= TokenRefreshPolicy.RELOGIN_RECOVERY_INTERVAL_MS)
+            if (!due2 && !recover2) return@withLock latest
             if (latest.refreshToken.isBlank()) {
-                updateAccount(id) { it.copy(needsRelogin = true) }
+                // 密文仍在但本次解密为空（Keystore 暂态不可用）：不标死，留给下次重试。
+                if (latest.accessToken.isBlank() && latest.accessTokenCipher.isNotBlank()) return@withLock null
+                updateAccount(id) { it.copy(needsRelogin = true, reloginCheckedAt = now2) }
                 invalidateStickyAccount(id)
                 return@withLock null
             }
             try {
                 val refreshed = ChannelApi.refreshAccount(latest)
                 if (accountById(id) == null) return@withLock null
-                addOrUpdateAccount(refreshed.copy(needsRelogin = false))
+                val saved = addOrUpdateAccount(
+                    refreshed.copy(
+                        needsRelogin = false,
+                        tokenRefreshedAt = now2,
+                        reloginCheckedAt = 0L,
+                    ),
+                )
+                clearCooldownsForAccount(id)
+                saved
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 Log.w(TAG, "refresh failed: ${e.message}")
-                // 确认 refresh_token 被拒（401/403）或本机无 refresh_token 才标重登；
-                // 瞬时网络失败不标死，由调用方切到下一个候选账号。
+                // 确认 refresh_token 被拒（401/403）才标重登；瞬时网络失败不标死，由调用方切到下一个候选账号。
                 if (isCredentialFailure(e)) {
-                    updateAccount(id) { if (it.accessToken == latest.accessToken) it.copy(needsRelogin = true) else it }
+                    updateAccount(id) {
+                        if (it.accessToken == latest.accessToken) {
+                            it.copy(needsRelogin = true, reloginCheckedAt = now2)
+                        } else it
+                    }
                     invalidateStickyAccount(id)
                 } else {
-                    // 临时刷新失败：短冷却 30s，防止下一轮又选它撞刷新。
+                    // 临时刷新失败：短冷却 30s，防止下一轮又选它撞刷新；回试账号也记一次时间避免重锤。
                     coolDownAccount(id, "", 30_000L)
+                    if (recover2) updateAccount(id) { it.copy(reloginCheckedAt = now2) }
                 }
                 null
             }
@@ -1308,6 +1430,8 @@ class AppRepository private constructor() {
         private const val LOCK_STRIPES = 64
         /** 粘滞表条目上限：超过就淘汰最早的。 */
         private const val STICKY_MAX_ENTRIES = 512
+        /** 后台续期扫描间隔：15 分钟。 */
+        private const val TOKEN_MAINTENANCE_INTERVAL_MS = 15 * 60_000L
         const val FALLBACK_NOTE = "内置兜底"
 
         val instance: AppRepository by lazy { AppRepository() }
