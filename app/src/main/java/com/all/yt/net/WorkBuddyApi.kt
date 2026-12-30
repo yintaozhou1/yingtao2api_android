@@ -628,6 +628,7 @@ object WorkBuddyApi {
             }
             body.put("tools", tools)
             request.toolChoice?.takeIf { it == "auto" || it == "required" }?.let { body.put("tool_choice", it) }
+            request.parallelToolCalls?.let { body.put("parallel_tool_calls", it) }
         }
         request.temperature?.let { body.put("temperature", it) }
         request.topP?.let { body.put("top_p", it) }

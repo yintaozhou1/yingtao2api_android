@@ -507,6 +507,8 @@ data class ChatRequest(
     /** 路由会话标识；空串表示客户端未提供，不做粘性绑定。 */
     val sessionKey: String = "",
     val promptCacheKey: String? = null,
+    /** 客户端显式给出的 parallel_tool_calls；null 表示未提供，不向上游下发该键。 */
+    val parallelToolCalls: Boolean? = null,
 )
 
 data class TokenUsage(

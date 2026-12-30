@@ -512,6 +512,7 @@ object RaccoonApi {
             }
             body.put("tools", tools)
             request.toolChoice?.takeIf { it == "auto" || it == "required" }?.let { body.put("tool_choice", it) }
+            request.parallelToolCalls?.let { body.put("parallel_tool_calls", it) }
         }
         val effort = request.reasoningEffort?.takeIf { it.isNotBlank() }
         if (effort != null) {

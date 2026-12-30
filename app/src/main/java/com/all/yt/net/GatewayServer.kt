@@ -7,7 +7,6 @@ import com.all.yt.data.ChatMessage
 import com.all.yt.data.ChatRequest
 import com.all.yt.data.ChatResult
 import com.all.yt.data.ChatTool
-import com.all.yt.data.ChatToolCall
 import com.all.yt.data.GatewayLog
 import com.all.yt.data.ModelInfo
 import com.all.yt.data.TokenUsage
@@ -155,7 +154,7 @@ class GatewayServer(
             // 请求头/体读完后取消 30s 读超时：流式响应期间不向客户端继续读数据，
             // 避免某些客户端 keep-alive 探测触发异常；写超时由 socket 自身控制。
             socket.soTimeout = 0
-            route(request, output, socket)
+            route(request, input, output, socket)
         } catch (e: BodyTooLargeException) {
             runCatching { writeError(BufferedOutputStream(socket.getOutputStream()), 413, e.message ?: "request body is too large", code = "request_too_large") }
         } catch (e: BadRequestException) {
@@ -168,7 +167,7 @@ class GatewayServer(
         }
     }
 
-    private fun route(request: HttpRequest, output: OutputStream, socket: Socket) {
+    private fun route(request: HttpRequest, input: InputStream, output: OutputStream, socket: Socket) {
         val path = request.path.trimEnd('/').ifEmpty { "/" }
         if (request.method == "OPTIONS") {
             writeEmpty(output, 204, corsHeaders())
@@ -182,6 +181,13 @@ class GatewayServer(
             writeError(output, 401, "missing or invalid API key", type = "authentication_error", code = "invalid_api_key")
             return
         }
+        // Codex 对 Responses WebSocket 发 GET + Upgrade: websocket，先于普通路由处理。
+        val isWebSocketUpgrade = request.method == "GET" &&
+            request.headers["upgrade"]?.equals("websocket", ignoreCase = true) == true
+        if (isWebSocketUpgrade && (path == "/v1/responses" || path == "/responses")) {
+            handleResponsesWebSocket(request, input, output, socket)
+            return
+        }
         when {
             request.method == "GET" && (path == "/v1/models" || path == "/models") -> handleModels(output)
             request.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions") ->
@@ -189,6 +195,212 @@ class GatewayServer(
             request.method == "POST" && (path == "/v1/responses" || path == "/responses") ->
                 handleResponses(request, output, socket)
             else -> writeError(output, 404, "no route for ${request.method} ${path}", code = "not_found")
+        }
+    }
+
+    /**
+     * Responses WebSocket 模式（Codex responses_websockets）：
+     * 101 升级后每条 `response.create` 复用同一套 parseResponsesRequest/executeChat，
+     * 把 ResponsesStreamWriter 的 SSE 事件以 JSON 文本帧发回。
+     * 同一连接上 `previous_response_id` 拼回历史，支持增量续轮。
+     */
+    private fun handleResponsesWebSocket(request: HttpRequest, input: InputStream, output: OutputStream, socket: Socket) {
+        val key = request.headers["sec-websocket-key"].orEmpty().trim()
+        if (key.isEmpty()) {
+            writeError(output, 400, "missing sec-websocket-key", code = "invalid_request")
+            return
+        }
+        // 复用 readRequest 已包好的 BufferedInputStream，避免丢掉预读字节。
+        runCatching {
+            output.write(WsConnection.handshakeResponse(key).toByteArray(Charsets.ISO_8859_1))
+            output.flush()
+        }.onFailure { return }
+        val ws = WsConnection(input, output)
+        try {
+            while (true) {
+                // 读帧（含分片重组）；文本帧可能包含多个 JSON 消息（JSONL 容错）。
+                val message = readWsTextMessage(ws) ?: break
+                val payload = runCatching { JSONObject(message) }.getOrNull() ?: continue
+                val type = payload.optString("type")
+                when (type) {
+                    "response.create" -> {
+                        val requestBody = JSONObject(payload.toString())
+                        requestBody.remove("type")
+                        handleResponsesCreateOverWs(ws, requestBody, request.headers)
+                    }
+                    "response.interrupt", "response.cancel" -> {
+                        // 当前实现为同步阻塞逐条处理，没有可中断的并发响应；直接确认。
+                        val responseId = payload.optString("response_id")
+                        val ack = JSONObject()
+                            .put("type", if (type == "response.interrupt") "response.interrupt.accepted" else "response.cancel.acknowledged")
+                            .put("response_id", responseId)
+                        ws.sendText(ack.toString())
+                    }
+                    "response.steer" -> {
+                        // 不支持中途 steer：返回失败事件，客户端会重发完整请求。
+                        ws.sendText(
+                            JSONObject()
+                                .put("type", "response.interrupt.failed")
+                                .put("response_id", payload.optString("response_id"))
+                                .toString(),
+                        )
+                    }
+                    else -> {
+                        // 未知控制事件忽略，保持连接。
+                    }
+                }
+            }
+        } catch (_: IOException) {
+            // 客户端断开或服务停止。
+        } finally {
+            ws.sendClose()
+        }
+    }
+
+    /** 读取一个完整的文本消息（处理分片、Ping/Pong、Close）；返回 null 表示连接结束。 */
+    private fun readWsTextMessage(ws: WsConnection): String? {
+        val chunks = java.io.ByteArrayOutputStream()
+        var messageOpcode = -1
+        while (true) {
+            val frame = ws.readFrame() ?: return null
+            when (frame.opcode) {
+                WsConnection.OPCODE_PING -> ws.sendPong(frame.payload)
+                WsConnection.OPCODE_PONG -> {}
+                WsConnection.OPCODE_CLOSE -> {
+                    ws.sendClose()
+                    return null
+                }
+                WsConnection.OPCODE_TEXT -> {
+                    messageOpcode = frame.opcode
+                    chunks.write(frame.payload)
+                    if (frame.fin) return chunks.toString(Charsets.UTF_8.name())
+                }
+                WsConnection.OPCODE_BINARY -> {
+                    // 客户端不会发二进制数据帧；丢弃该消息继续读下一帧。
+                    chunks.reset()
+                    messageOpcode = -1
+                }
+                WsConnection.OPCODE_CONTINUATION -> {
+                    if (messageOpcode == WsConnection.OPCODE_TEXT) {
+                        chunks.write(frame.payload)
+                        if (frame.fin) return chunks.toString(Charsets.UTF_8.name())
+                    } else if (frame.fin) {
+                        chunks.reset()
+                        messageOpcode = -1
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    private fun handleResponsesCreateOverWs(
+        ws: WsConnection,
+        body: JSONObject,
+        headers: Map<String, String>,
+    ) {
+        val startedAt = System.currentTimeMillis()
+        val modelKeyRequested = body.optString("model")
+        val responseId = "resp_${UUID.randomUUID().toString().replace("-", "")}"
+        val createdAt = System.currentTimeMillis() / 1000L
+        val endpoint = "/v1/responses"
+
+        fun fail(code: String, message: String, status: Int = 400) {
+            ws.sendText(
+                JSONObject()
+                    .put("type", "error")
+                    .put("status", status)
+                    .put("error", JSONObject().put("code", code).put("message", message).put("type", errorType(status)))
+                    .toString(),
+            )
+        }
+
+        val resolved = resolveModel(modelKeyRequested)
+        if (resolved == null) {
+            recordFailure(endpoint, modelKeyRequested, ChatResult(ok = false, error = "model not found: $modelKeyRequested", statusCode = 404, model = modelKeyRequested), true, startedAt)
+            fail("model_not_found", "model not found: $modelKeyRequested", 404)
+            return
+        }
+        val (channel, model) = resolved
+        val previousId = if (body.isNull("previous_response_id")) null else body.optString("previous_response_id").takeIf { it.isNotBlank() }
+        val instructions = body.optString("instructions")
+        // 拼回历史：previous_response_id 指向本连接上缓存的历史 + 本次增量 input。
+        val fullInput = JSONArray()
+        if (previousId != null) {
+            val prior = synchronized(responsesHistoryLock) { responsesHistory[previousId] }
+            if (prior == null) {
+                // 连接重建或历史被淘汰：让 Codex 回退为发送完整 input 重试。
+                ws.sendText(
+                    JSONObject()
+                        .put("type", "error")
+                        .put("error", JSONObject()
+                            .put("code", "previous_response_not_found")
+                            .put("message", "Previous response was not found. Retrying the full request.")
+                            .put("type", "invalid_request_error"))
+                        .toString(),
+                )
+                return
+            }
+            for (i in 0 until prior.length()) fullInput.put(prior.opt(i))
+        }
+        val deltaInput = body.opt("input")
+        if (deltaInput is JSONArray) {
+            for (i in 0 until deltaInput.length()) fullInput.put(deltaInput.opt(i))
+        } else if (deltaInput is String && deltaInput.isNotEmpty()) {
+            fullInput.put(JSONObject().put("type", "message").put("role", "user").put("content", deltaInput))
+        }
+        val effectiveBody = JSONObject(body.toString())
+        effectiveBody.put("input", fullInput)
+        effectiveBody.put("instructions", instructions)
+        effectiveBody.put("previous_response_id", JSONObject.NULL)
+        effectiveBody.put("stream", true)
+        // Codex 的预热请求：generate=false 只建连不推理，回一个空 completed 并缓存 input 供续轮拼接。
+        if (body.has("generate") && !body.isNull("generate") && body.opt("generate") == false) {
+            val warm = buildResponseObject(responseId, modelKeyRequested, createdAt, ChatResult(ok = true), effectiveBody)
+                .put("status", "completed")
+                .put("output", JSONArray())
+            ws.sendText(JSONObject().put("type", "response.created").put("sequence_number", 0).put("response", warm).toString())
+            ws.sendText(JSONObject().put("type", "response.completed").put("sequence_number", 1).put("response", warm).toString())
+            saveResponseHistory(responseId, effectiveBody, ChatResult(ok = true), includeOutput = false)
+            return
+        }
+        val sessionKey = sessionKey(effectiveBody, headers)
+        val chatRequest = parseResponsesRequest(effectiveBody, sessionKey, promptCacheKey(effectiveBody, sessionKey))
+        if (chatRequest == null) {
+            fail("invalid_request", "invalid responses input")
+            return
+        }
+        // 事件发送器：ResponsesStreamWriter 依赖 SseWriter，WS 模式下 send() 直接发文本帧。
+        val writer = SseWriter(ByteArrayOutputStream(), wsSink = { data, _ -> ws.sendText(data) })
+        val responsesWriter = ResponsesStreamWriter(writer, responseId, modelKeyRequested, createdAt, effectiveBody)
+        var emitted = false
+        val result = try {
+            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = null) { delta ->
+                if (ws.isClosed) throw ClientDisconnectedException()
+                if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
+                    synchronized(writer) {
+                        emitted = true
+                        responsesWriter.onDelta(delta)
+                    }
+                }
+            }
+        } catch (_: ClientDisconnectedException) {
+            return
+        }
+        // WS 的「response.create」实际输入是 effectiveBody.input（含 previous_response_id 拼回的历史），
+        // 不是 delta；但 effectiveBody.input 已包含拼接后的全量，直接保存即可。
+        if (!result.ok && !emitted && !writer.started) {
+            fail(errorCode(result.statusCode), result.error.ifBlank { "upstream error" }, result.statusCode.coerceIn(400, 599))
+            return
+        }
+        if (!result.ok) {
+            responsesWriter.fail(result.error.ifBlank { "upstream error" })
+        } else {
+            responsesWriter.complete(result)
+        }
+        // 记录本轮完整 input（delta + 模型输出项），供后续 previous_response_id 续轮拼接。
+        if (result.ok) {
+            saveResponseHistory(responseId, effectiveBody, result)
         }
     }
 
@@ -444,10 +656,6 @@ class GatewayServer(
             return
         }
         val modelKeyRequested = body.optString("model")
-        if (!body.isNull("previous_response_id") && body.optString("previous_response_id").isNotBlank()) {
-            writeError(output, 400, "previous_response_id is not supported", code = "unsupported_parameter")
-            return
-        }
         val textFormat = body.optJSONObject("text")?.optJSONObject("format")?.optString("type").orEmpty()
         if (textFormat.isNotBlank() && textFormat != "text") {
             writeError(output, 400, "text.format type is not supported", code = "unsupported_parameter")
@@ -463,7 +671,27 @@ class GatewayServer(
         val (channel, model) = resolved
         val stream = body.optBoolean("stream", false)
         val sessionKey = sessionKey(body, request.headers)
-        val chatRequest = parseResponsesRequest(body, sessionKey, promptCacheKey(body, sessionKey))
+        // HTTP 模式也支持 previous_response_id：用内存历史把上一轮的 input+output 拼回。
+        val responseHistoryBody = if (!body.isNull("previous_response_id") && body.optString("previous_response_id").isNotBlank()) {
+            val prior = synchronized(responsesHistoryLock) { responsesHistory[body.optString("previous_response_id")] }
+            if (prior == null) {
+                writeError(output, 400, "Previous response was not found. Retrying the full request.", code = "previous_response_not_found")
+                return
+            }
+            val merged = JSONArray()
+            for (i in 0 until prior.length()) merged.put(prior.opt(i))
+            val delta = body.opt("input")
+            if (delta is JSONArray) {
+                for (i in 0 until delta.length()) merged.put(delta.opt(i))
+            } else if (delta is String && delta.isNotEmpty()) {
+                merged.put(JSONObject().put("type", "message").put("role", "user").put("content", delta))
+            }
+            JSONObject(body.toString()).apply {
+                put("input", merged)
+                put("previous_response_id", JSONObject.NULL)
+            }
+        } else body
+        val chatRequest = parseResponsesRequest(responseHistoryBody, sessionKey, promptCacheKey(responseHistoryBody, sessionKey))
         if (chatRequest == null) {
             writeError(output, 400, "invalid responses input", code = "invalid_request")
             return
@@ -476,12 +704,13 @@ class GatewayServer(
             if (!result.ok) {
                 writeError(output, result.statusCode.coerceIn(400, 599), result.error.ifBlank { "upstream error" }, type = errorType(result.statusCode), code = errorCode(result.statusCode))
             } else {
-                writeJson(output, 200, buildResponseObject(responseId, modelKeyRequested, createdAt, result, body))
+                saveResponseHistory(responseId, responseHistoryBody, result)
+                writeJson(output, 200, buildResponseObject(responseId, modelKeyRequested, createdAt, result, responseHistoryBody))
             }
             return
         }
         val writer = SseWriter(output)
-        val responsesWriter = ResponsesStreamWriter(writer, responseId, modelKeyRequested, createdAt, body)
+        val responsesWriter = ResponsesStreamWriter(writer, responseId, modelKeyRequested, createdAt, responseHistoryBody)
         var emitted = false
         val keepAlive = SseKeepAlive(writer)
         keepAlive.start()
@@ -506,9 +735,65 @@ class GatewayServer(
         if (!result.ok) {
             responsesWriter.fail(result.error.ifBlank { "upstream error" })
         } else {
+            saveResponseHistory(responseId, responseHistoryBody, result)
             responsesWriter.complete(result)
         }
         writer.close()
+    }
+
+    /** Responses HTTP 模式的 previous_response_id 历史（进程内，最多保留 32 条）。 */
+    private val responsesHistoryLock = Any()
+    private val responsesHistory = LinkedHashMap<String, JSONArray>()
+
+    private fun saveResponseHistory(responseId: String, body: JSONObject, result: ChatResult, includeOutput: Boolean = true) {
+        val items = JSONArray()
+        val input = body.opt("input")
+        if (input is JSONArray) {
+            for (i in 0 until input.length()) items.put(input.opt(i))
+        } else if (input is String) {
+            items.put(JSONObject().put("type", "message").put("role", "user").put("content", input))
+        }
+        if (!includeOutput) {
+            synchronized(responsesHistoryLock) {
+                responsesHistory[responseId] = items
+                while (responsesHistory.size > 32) {
+                    val first = responsesHistory.keys.firstOrNull() ?: break
+                    responsesHistory.remove(first)
+                }
+            }
+            return
+        }
+        if (result.reasoning.isNotEmpty()) {
+            items.put(
+                JSONObject()
+                    .put("type", "reasoning")
+                    .put("summary", JSONArray().put(JSONObject().put("type", "summary_text").put("text", result.reasoning))),
+            )
+        }
+        if (result.text.isNotEmpty() || result.toolCalls.isEmpty()) {
+            items.put(
+                JSONObject()
+                    .put("type", "message")
+                    .put("role", "assistant")
+                    .put("content", JSONArray().put(JSONObject().put("type", "output_text").put("text", result.text))),
+            )
+        }
+        result.toolCalls.forEach { call ->
+            items.put(
+                JSONObject()
+                    .put("type", "function_call")
+                    .put("call_id", call.id)
+                    .put("name", call.name)
+                    .put("arguments", call.arguments),
+            )
+        }
+        synchronized(responsesHistoryLock) {
+            responsesHistory[responseId] = items
+            while (responsesHistory.size > 32) {
+                val first = responsesHistory.keys.firstOrNull() ?: break
+                responsesHistory.remove(first)
+            }
+        }
     }
 
     private fun executeChat(
@@ -780,7 +1065,7 @@ class GatewayServer(
             else -> null
         }
         return ChatRequest(
-            messages = messages,
+            messages = normalizeToolHistory(messages),
             tools = tools,
             toolChoice = toolChoice,
             maxTokens = maxTokens,
@@ -790,27 +1075,12 @@ class GatewayServer(
             reasoningEffort = effort,
             sessionKey = sessionKey,
             promptCacheKey = cacheKey ?: promptCacheKey(body, sessionKey),
+            parallelToolCalls = body.optBooleanOrNull("parallel_tool_calls"),
         )
     }
 
     private fun parseResponsesRequest(body: JSONObject, sessionKey: String, cacheKey: String? = null): ChatRequest? {
-        val messages = mutableListOf<ChatMessage>()
-        val instructions = body.optString("instructions")
-        if (instructions.isNotBlank()) messages.add(ChatMessage(role = "system", content = instructions))
-        val input = body.opt("input")
-        when {
-            input is String -> messages.add(ChatMessage(role = "user", content = input))
-            input is JSONArray -> {
-                for (i in 0 until input.length()) {
-                    val item = input.optJSONObject(i) ?: continue
-                    convertResponseItem(item, messages)
-                }
-            }
-            else -> {
-                val fallback = body.optJSONArray("messages")
-                if (fallback != null) messages.addAll(parseMessages(fallback))
-            }
-        }
+        val messages = responsesInputToMessages(body)
         if (messages.isEmpty()) return null
         val tools = parseTools(body.optJSONArray("tools"))
         val maxTokens = body.optInt("max_output_tokens", 0).takeIf { it > 0 }
@@ -824,7 +1094,7 @@ class GatewayServer(
             else -> null
         }
         return ChatRequest(
-            messages = messages,
+            messages = normalizeToolHistory(messages),
             tools = tools,
             toolChoice = toolChoice,
             maxTokens = maxTokens,
@@ -832,153 +1102,11 @@ class GatewayServer(
             reasoningEffort = effort,
             sessionKey = sessionKey,
             promptCacheKey = cacheKey ?: promptCacheKey(body, sessionKey),
+            parallelToolCalls = body.optBooleanOrNull("parallel_tool_calls"),
         )
     }
 
-    private fun convertResponseItem(item: JSONObject, out: MutableList<ChatMessage>) {
-        val type = item.optString("type")
-        when (type) {
-            "function_call" -> {
-                val callId = item.optString("call_id").ifBlank { item.optString("id") }
-                val name = item.optString("name")
-                val args = item.optString("arguments").ifBlank { "{}" }
-                out.add(ChatMessage(role = "assistant", content = "", toolCalls = listOf(ChatToolCall(callId, name, args))))
-            }
-            "function_call_output" -> {
-                val callId = item.optString("call_id")
-                val output = when (val raw = item.opt("output")) {
-                    is String -> raw
-                    is JSONArray -> collectTextParts(raw)
-                    is JSONObject -> raw.toString()
-                    null -> ""
-                    else -> raw.toString()
-                }
-                out.add(ChatMessage(role = "tool", content = output, toolCallId = callId))
-            }
-            "reasoning" -> {
-                // Historical reasoning is not sent back to chat upstreams.
-            }
-            "message", "" -> {
-                val role = when (item.optString("role")) {
-                    "developer" -> "system"
-                    "assistant" -> "assistant"
-                    "system" -> "system"
-                    else -> "user"
-                }
-                val content = item.opt("content")
-                when (content) {
-                    is String -> out.add(ChatMessage(role = role, content = content))
-                    is JSONArray -> {
-                        val msg = convertContentParts(role, content)
-                        if (msg != null) out.add(msg)
-                    }
-                }
-            }
-            else -> {
-                // Unknown item types are ignored for compatibility.
-            }
-        }
-    }
-
-    private fun parseMessages(arr: JSONArray?): List<ChatMessage> {
-        if (arr == null) return emptyList()
-        val result = mutableListOf<ChatMessage>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val role = when (obj.optString("role")) {
-                "developer" -> "system"
-                "assistant" -> "assistant"
-                "system" -> "system"
-                "tool" -> "tool"
-                else -> "user"
-            }
-            val contentRaw = obj.opt("content")
-            var msg: ChatMessage = when (contentRaw) {
-                is String -> ChatMessage(role = role, content = contentRaw)
-                is JSONArray -> convertContentParts(role, contentRaw) ?: continue
-                null -> ChatMessage(role = role, content = "")
-                else -> ChatMessage(role = role, content = contentRaw.toString())
-            }
-            if (role == "assistant") {
-                val calls = obj.optJSONArray("tool_calls")
-                if (calls != null) {
-                    val list = mutableListOf<ChatToolCall>()
-                    for (j in 0 until calls.length()) {
-                        val call = calls.optJSONObject(j) ?: continue
-                        val fn = call.optJSONObject("function")
-                        val name = fn?.optString("name").orEmpty()
-                        val args = when (val a = fn?.opt("arguments")) {
-                            is String -> a
-                            is JSONObject -> a.toString()
-                            else -> "{}"
-                        }
-                        if (name.isNotBlank()) list.add(ChatToolCall(call.optString("id"), name, args))
-                    }
-                    msg = msg.copy(toolCalls = list)
-                }
-                val reasoning = obj.optString("reasoning_content")
-                if (reasoning.isNotBlank()) msg = msg.copy(reasoningContent = reasoning)
-            }
-            if (role == "tool") {
-                val text = msg.content.ifBlank {
-                    msg.rawContentJson?.let { raw -> runCatching { collectTextParts(JSONArray(raw)) }.getOrDefault("") }.orEmpty()
-                }
-                msg = msg.copy(content = text, rawContentJson = null, toolCallId = obj.optString("tool_call_id"), name = obj.optString("name"))
-            }
-            result.add(msg)
-        }
-        return result
-    }
-
-    private fun convertContentParts(role: String, parts: JSONArray): ChatMessage? {
-        val text = StringBuilder()
-        val rawParts = JSONArray()
-        for (i in 0 until parts.length()) {
-            val part = parts.optJSONObject(i)
-            if (part == null) {
-                val s = parts.optString(i)
-                if (s.isNotBlank()) text.append(s)
-                continue
-            }
-            val type = part.optString("type")
-            when (type) {
-                "text", "input_text", "output_text" -> {
-                    val t = part.optString("text")
-                    if (t.isNotEmpty()) text.append(t)
-                }
-                "refusal" -> text.append(part.optString("refusal"))
-                "image_url" -> rawParts.put(part)
-                "input_image" -> {
-                    val url = when (val u = part.opt("image_url")) {
-                        null -> ""
-                        is String -> u
-                        is JSONObject -> u.optString("url")
-                        else -> ""
-                    }
-                    if (url.isNotBlank()) rawParts.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", url)))
-                }
-                else -> {
-                    val t = part.optString("text")
-                    if (t.isNotEmpty()) text.append(t)
-                }
-            }
-        }
-        if (rawParts.length() == 0) return ChatMessage(role = role, content = text.toString())
-        val content = JSONArray()
-        if (text.isNotEmpty()) content.put(JSONObject().put("type", "text").put("text", text.toString()))
-        for (i in 0 until rawParts.length()) content.put(rawParts.opt(i))
-        return ChatMessage(role = role, content = text.toString(), rawContentJson = content.toString())
-    }
-
-    private fun collectTextParts(arr: JSONArray): String {
-        val sb = StringBuilder()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i)
-            if (item != null) sb.append(item.optString("text").ifBlank { item.optString("output_text") })
-            else sb.append(arr.optString(i))
-        }
-        return sb.toString()
-    }
+    private fun parseMessages(arr: JSONArray?): List<ChatMessage> = chatMessagesFromJson(arr)
 
     private fun parseTools(arr: JSONArray?): List<ChatTool> {
         if (arr == null) return emptyList()
@@ -986,6 +1114,21 @@ class GatewayServer(
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val type = obj.optString("type")
+            if (type == "custom") {
+                // Codex 的自由格式工具（如 apply_patch）：声明成单字符串参数的 function。
+                val customName = obj.optString("name")
+                if (customName.isNotBlank()) {
+                    val params = JSONObject()
+                        .put("type", "object")
+                        .put(
+                            "properties",
+                            JSONObject().put("input", JSONObject().put("type", "string")),
+                        )
+                        .put("required", JSONArray().put("input"))
+                    result.add(ChatTool(name = customName, description = obj.optString("description"), parametersJson = params.toString()))
+                }
+                continue
+            }
             if (type.isNotBlank() && type != "function") continue
             val fn = obj.optJSONObject("function")
             val name = fn?.optString("name")?.takeIf { it.isNotBlank() } ?: obj.optString("name")
@@ -1611,13 +1754,18 @@ class GatewayServer(
 
     private class BadRequestException(message: String) : IOException(message)
 
-    private inner class SseWriter(private val output: OutputStream) {
+    private inner class SseWriter(
+        private val output: OutputStream,
+        /** 非空时进入 WebSocket 模式：send() 直接把 JSON 文本发成 WS 帧，不写 SSE 头与心跳。 */
+        private val wsSink: ((String, String?) -> Unit)? = null,
+    ) {
         @Volatile
         var started = false
             private set
 
         @Synchronized
         fun keepAlive() {
+            if (wsSink != null) return
             // 只有已提交 SSE 流（writer.started）才发注释心跳；首段前不提交 200 头，
             // 这样上游首 Token 前失败仍能切号并以正常 HTTP 4xx/5xx 返回错误给客户端。
             if (started) {
@@ -1629,6 +1777,7 @@ class GatewayServer(
         fun start() {
             if (started) return
             started = true
+            if (wsSink != null) return
             val head = "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: text/event-stream; charset=utf-8\r\n" +
                 "Cache-Control: no-cache, no-transform\r\n" +
@@ -1643,6 +1792,11 @@ class GatewayServer(
         @Synchronized
         fun send(data: String, event: String? = null) {
             start()
+            val sink = wsSink
+            if (sink != null) {
+                sink(data, event)
+                return
+            }
             val payload = buildString {
                 if (event != null) append("event: ").append(event).append('\n')
                 append("data: ").append(data).append("\n\n")
@@ -1652,6 +1806,7 @@ class GatewayServer(
 
         @Synchronized
         fun close() {
+            if (wsSink != null) return
             if (!started) return
             runCatching {
                 output.write("0\r\n\r\n".toByteArray(Charsets.UTF_8))
