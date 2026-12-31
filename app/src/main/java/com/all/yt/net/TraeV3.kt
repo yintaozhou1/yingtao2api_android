@@ -98,10 +98,19 @@ internal object TraeV3 {
 
     class Flat(val prompt: String, val system: String)
 
-    fun flatten(messages: List<ChatMessage>): Flat? {
+    private class MessageBlock(val message: ChatMessage, val text: String)
+
+    private class FlatParts(val blocks: List<MessageBlock>, val system: String) {
+        fun flat(): Flat? = if (blocks.isEmpty() && system.isEmpty()) null
+        else Flat(blocks.joinToString("\n\n") { it.text }, system)
+    }
+
+    fun flatten(messages: List<ChatMessage>): Flat? = flattenParts(messages).flat()
+
+    private fun flattenParts(messages: List<ChatMessage>): FlatParts {
         val names = HashMap<String, String>()
         for (m in messages) for (c in m.toolCalls) if (c.id.isNotBlank() && c.name.isNotBlank()) names[c.id] = c.name
-        val blocks = ArrayList<String>()
+        val blocks = ArrayList<MessageBlock>()
         val system = ArrayList<String>()
         for (m in messages) {
             val role = m.role.lowercase()
@@ -110,27 +119,141 @@ internal object TraeV3 {
                 if (text.isNotBlank()) system.add(text.trim())
                 continue
             }
-            when (role) {
-                "user" -> blocks.add("User: $text")
+            val block = when (role) {
+                "user" -> "User: $text"
                 "assistant" -> {
                     val sb = StringBuilder(if (text.isBlank()) "Assistant:" else "Assistant: ${text.trim()}")
                     for (c in m.toolCalls) {
                         if (c.name.isBlank()) continue
                         sb.append("\n[Assistant called tool ${c.name} (call_id=${c.id}) with arguments: ${c.arguments}]")
                     }
-                    blocks.add(sb.toString())
+                    sb.toString()
                 }
                 "tool", "function" -> {
                     val id = m.toolCallId
                     val name = m.name.ifBlank { names[id].orEmpty() }
                     val label = if (name.isNotBlank()) "call_id=$id, name=$name" else "call_id=$id"
-                    blocks.add("Tool result ($label):\n$text")
+                    "Tool result ($label):\n$text"
                 }
-                else -> blocks.add("$role: $text")
+                else -> "$role: $text"
+            }
+            blocks.add(MessageBlock(m, block))
+        }
+        return FlatParts(blocks, system.joinToString("\n\n"))
+    }
+
+    internal fun fitFlat(messages: List<ChatMessage>, limit: Int = INPUT_MAX_BYTES - 1024): Flat? {
+        val parts = flattenParts(messages)
+        val original = parts.flat() ?: return null
+        fun fits(flat: Flat): Boolean = 2L * (flat.prompt.length.toLong() + flat.system.length) <= limit &&
+            inputSizeForPrompt(wirePrompt(flat)) <= limit
+        if (fits(original)) return original
+
+        val blocks = parts.blocks
+        if (blocks.isEmpty()) return trimPrompt(wirePrompt(original), limit)
+        fun tail(start: Int, firstUser: Int = -1): Flat = Flat(buildString {
+            val omitted = start - (if (firstUser >= 0) 1 else 0)
+            if (omitted > 0) append("[较早的 ${omitted} 条对话已省略，以适配 TRAE 上下文上限]\n\n")
+            if (firstUser >= 0) append(blocks[firstUser].text).append("\n\n")
+            for (i in start until blocks.size) {
+                if (i > start) append("\n\n")
+                append(blocks[i].text)
+            }
+        }, original.system)
+
+        // 从最短的完整尾窗开始；切点不能落在已配对的工具调用与结果之间。
+        val starts = tailStarts(blocks)
+        var best = starts.lastIndex
+        var fitted = tail(starts[best])
+        if (!fits(fitted)) {
+            // 连最短尾窗都放不下时，截断系统指令与尾窗合并后的文本，而不是拒绝请求。
+            return trimPrompt(wirePrompt(fitted), limit, preferredTail = fitted.prompt.length)
+        }
+        val tailLengths = LongArray(blocks.size + 1)
+        for (i in blocks.indices.reversed()) tailLengths[i] = tailLengths[i + 1] + blocks[i].text.length
+        var lo = 1 // start = 0 就是原始对话，已经确认超限。
+        var hi = best - 1
+        while (lo <= hi) {
+            val mid = lo + (hi - lo) / 2
+            val start = starts[mid]
+            // 文本在 JSON 中出现两次；字符数的下界已超限时，不再拼接这个候选。
+            val candidate = if (2 * (tailLengths[start] + original.system.length) > limit) null else tail(start)
+            if (candidate != null && fits(candidate)) {
+                fitted = candidate
+                best = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
             }
         }
-        if (blocks.isEmpty() && system.isEmpty()) return null
-        return Flat(blocks.joinToString("\n\n"), system.joinToString("\n\n"))
+        val firstUser = blocks.indexOfFirst { it.message.role.equals("user", ignoreCase = true) }
+        val start = starts[best]
+        if (firstUser in 0 until start &&
+            2 * (tailLengths[start] + original.system.length + blocks[firstUser].text.length) <= limit
+        ) {
+            val withFirstUser = tail(start, firstUser)
+            if (fits(withFirstUser)) return withFirstUser
+        }
+        return fitted
+    }
+
+    private fun tailStarts(blocks: List<MessageBlock>): List<Int> {
+        val calls = HashMap<String, Int>()
+        val changes = IntArray(blocks.size + 1)
+        for ((i, block) in blocks.withIndex()) {
+            val m = block.message
+            when (m.role.lowercase()) {
+                "assistant" -> for (c in m.toolCalls) {
+                    if (c.id.isNotBlank() && c.name.isNotBlank()) calls[c.id] = i
+                }
+                "tool", "function" -> calls[m.toolCallId]?.let { call ->
+                    changes[call + 1]++
+                    changes[i + 1]--
+                }
+            }
+        }
+        var open = 0
+        return blocks.indices.filter { start ->
+            open += changes[start]
+            open == 0
+        }
+    }
+
+    private fun trimPrompt(prompt: String, limit: Int, preferredTail: Int = 0): Flat? {
+        if (inputSizeForPrompt("") > limit) return null
+        val marker = "\n…[中间部分已截断]…\n".takeIf { inputSizeForPrompt(it) <= limit }.orEmpty()
+        fun splitsSurrogate(at: Int): Boolean = at in 1 until prompt.length &&
+            Character.isSurrogatePair(prompt[at - 1], prompt[at])
+
+        var best = marker
+        var minTail = 0
+        // 如果只裁系统指令就能保住整个尾窗（含完整工具配对），优先这样做。
+        val firstCharEnd = if (splitsSurrogate(1)) 2 else 1
+        if (preferredTail in 1..limit / 2 && firstCharEnd <= prompt.length - preferredTail) {
+            val withWholeTail = prompt.take(firstCharEnd) + marker + prompt.takeLast(preferredTail)
+            if (inputSizeForPrompt(withWholeTail) <= limit) {
+                best = withWholeTail
+                minTail = preferredTail
+            }
+        }
+        var lo = maxOf(1, minTail)
+        // 两份 prompt 都计入字节数，另留两个字符供代理对边界向内取整。
+        var hi = minOf(prompt.length, limit / 2 + 2)
+        while (lo <= hi) {
+            val kept = lo + (hi - lo) / 2
+            var head = minOf(kept / 2, kept - minTail)
+            var tail = prompt.length - (kept - head)
+            if (splitsSurrogate(head)) head--
+            if (splitsSurrogate(tail)) tail++
+            val candidate = prompt.take(head) + marker + prompt.substring(tail)
+            if (inputSizeForPrompt(candidate) <= limit) {
+                best = candidate
+                lo = kept + 1
+            } else {
+                hi = kept - 1
+            }
+        }
+        return Flat(best, "")
     }
 
     private fun contentText(m: ChatMessage): String {
@@ -347,6 +470,22 @@ internal object TraeV3 {
         return vars.toString()
     }
 
+    private fun wirePrompt(flat: Flat): String =
+        if (flat.system.isNotBlank()) "${flat.system}\n\n${flat.prompt}" else flat.prompt
+
+    private fun queryForPrompt(prompt: String): String = JSONArray().put(
+        JSONObject().put("type", "text").put("data", JSONObject().put("content", prompt)),
+    ).toString()
+
+    private fun userInput(prompt: String, query: String, id: String): JSONObject = JSONObject()
+        .put("id", id)
+        .put("messages", JSONArray().put(JSONObject().put("type", "text").put("text_content", prompt)))
+        .put("query", query)
+
+    /** 按实际请求的两处 prompt 和 JSON 转义计算 UTF-8 字节数；24 位十六进制 ID 等长。 */
+    internal fun inputSizeForPrompt(prompt: String): Int =
+        userInput(prompt, queryForPrompt(prompt), "000000000000000000000000").toString().toByteArray(Charsets.UTF_8).size
+
     fun buildTaskBody(
         account: Account,
         model: ModelInfo,
@@ -360,10 +499,8 @@ internal object TraeV3 {
         val f = flat ?: flatten(request.messages) ?: return null
         val cfg = baseModelId(model)
         val tools = fillTaskTools(offeredTools(request))
-        val prompt = if (f.system.isNotBlank()) "${f.system}\n\n${f.prompt}" else f.prompt
-        val query = JSONArray().put(
-            JSONObject().put("type", "text").put("data", JSONObject().put("content", prompt)),
-        ).toString()
+        val prompt = wirePrompt(f)
+        val query = queryForPrompt(prompt)
         val now = Date(nowMs)
         val body = JSONObject()
         body.put("agent_id", JSONObject.NULL)
@@ -388,13 +525,7 @@ internal object TraeV3 {
         body.put("permission_profile_id", "auto_approval")
         body.put("extra", JSONObject().put("auth_token", account.accessToken).put("user_scope", "marscode"))
         body.put("query", query)
-        body.put(
-            "user_input",
-            JSONObject()
-                .put("id", hex(ByteArray(12).also { SecureRandom().nextBytes(it) }))
-                .put("messages", JSONArray().put(JSONObject().put("type", "text").put("text_content", prompt)))
-                .put("query", query),
-        )
+        body.put("user_input", userInput(prompt, query, hex(ByteArray(12).also { SecureRandom().nextBytes(it) })))
         body.put("history_id_list", JSONArray())
         body.put("missing_history", JSONObject.NULL)
         body.put("available_tool_list", tools.available)
@@ -511,6 +642,7 @@ internal object TraeV3 {
         private val usageCounts = ArrayList<TokenUsage>()
         private val pending = ArrayList<Pair<String, JSONObject>>()
         private var hold = false
+        private var holdStartedAt = 0L
         private var shown = 0
         private var chars = 0
         private var finalCalls: List<ChatToolCall> = emptyList()
@@ -541,10 +673,13 @@ internal object TraeV3 {
                 return
             }
             if (hold && ev == "thought") {
+                if (pending.isEmpty()) holdStartedAt = nowMs()
                 pending.add(ev to d)
                 shown += d.str("thought").length
                 chars += d.str("reasoning_content").length
-                if (shown < 160 && chars < 4096 && pending.size < 1024) return
+                // 与参考实现一致：短前言最多扣 2 秒，之后收到下一个 thought 就整体放行，
+                // 避免低速小 thought / tool_call 场景下首个增量被无限期扣住。
+                if (shown < 160 && chars < 4096 && pending.size < 1024 && nowMs() - holdStartedAt < 2000L) return
                 hold = false
                 flushPending()
                 return
@@ -814,7 +949,7 @@ internal object TraeV3 {
         onDelta: (ChatDelta) -> Unit,
         idleTimeoutMs: Int = timeoutMs,
     ): ChatResult? {
-        val flat = flatten(request.messages) ?: return null
+        val flat = fitFlat(request.messages) ?: return null
         val deviceId = TraeApi.wireDeviceId(account)
         val machineId = account.machineId.ifBlank { com.all.yt.data.sha256Hex("trae-machine:${account.userId}") }
         val seed = (request.promptCacheKey ?: request.sessionKey).trim()
@@ -954,6 +1089,8 @@ internal object TraeV3 {
                 }
             }
             var finish = sink.finishReason.ifBlank { "stop" }
+            // 所有工具调用都被过滤掉时，不能让 finish 仍停在 tool_calls（客户端会等不存在的调用）。
+            if (calls.isEmpty() && finish == "tool_calls") finish = "stop"
             if (calls.isNotEmpty() && finish != "length") finish = "tool_calls"
             return ChatResult(
                 ok = true,

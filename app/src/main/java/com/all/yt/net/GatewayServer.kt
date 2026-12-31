@@ -217,11 +217,14 @@ class GatewayServer(
             output.flush()
         }.onFailure { return }
         val ws = WsConnection(input, output)
+        // 独立读线程持续处理 Ping/Pong/Close：生成一轮响应期间，读循环不会再被阻塞。
+        val reader = WsReader(ws).also { it.start() }
         try {
             while (true) {
-                // 读帧（含分片重组）；文本帧可能包含多个 JSON 消息（JSONL 容错）。
-                val message = readWsTextMessage(ws) ?: break
-                val payload = runCatching { JSONObject(message) }.getOrNull() ?: continue
+                val event = reader.take()
+                if (event !is WsInbound.Text) break
+                if (ws.isClosed) break
+                val payload = runCatching { JSONObject(event.text) }.getOrNull() ?: continue
                 val type = payload.optString("type")
                 when (type) {
                     "response.create" -> {
@@ -235,63 +238,33 @@ class GatewayServer(
                         val ack = JSONObject()
                             .put("type", if (type == "response.interrupt") "response.interrupt.accepted" else "response.cancel.acknowledged")
                             .put("response_id", responseId)
-                        ws.sendText(ack.toString())
+                        if (!ws.sendText(ack.toString())) break
                     }
                     "response.steer" -> {
                         // 不支持中途 steer：返回失败事件，客户端会重发完整请求。
-                        ws.sendText(
+                        val sent = ws.sendText(
                             JSONObject()
                                 .put("type", "response.interrupt.failed")
                                 .put("response_id", payload.optString("response_id"))
                                 .toString(),
                         )
+                        if (!sent) break
                     }
                     else -> {
                         // 未知控制事件忽略，保持连接。
                     }
                 }
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (_: IOException) {
             // 客户端断开或服务停止。
         } finally {
             ws.sendClose()
-        }
-    }
-
-    /** 读取一个完整的文本消息（处理分片、Ping/Pong、Close）；返回 null 表示连接结束。 */
-    private fun readWsTextMessage(ws: WsConnection): String? {
-        val chunks = java.io.ByteArrayOutputStream()
-        var messageOpcode = -1
-        while (true) {
-            val frame = ws.readFrame() ?: return null
-            when (frame.opcode) {
-                WsConnection.OPCODE_PING -> ws.sendPong(frame.payload)
-                WsConnection.OPCODE_PONG -> {}
-                WsConnection.OPCODE_CLOSE -> {
-                    ws.sendClose()
-                    return null
-                }
-                WsConnection.OPCODE_TEXT -> {
-                    messageOpcode = frame.opcode
-                    chunks.write(frame.payload)
-                    if (frame.fin) return chunks.toString(Charsets.UTF_8.name())
-                }
-                WsConnection.OPCODE_BINARY -> {
-                    // 客户端不会发二进制数据帧；丢弃该消息继续读下一帧。
-                    chunks.reset()
-                    messageOpcode = -1
-                }
-                WsConnection.OPCODE_CONTINUATION -> {
-                    if (messageOpcode == WsConnection.OPCODE_TEXT) {
-                        chunks.write(frame.payload)
-                        if (frame.fin) return chunks.toString(Charsets.UTF_8.name())
-                    } else if (frame.fin) {
-                        chunks.reset()
-                        messageOpcode = -1
-                    }
-                }
-                else -> {}
-            }
+            ws.markClosed()
+            reader.interrupt()
+            reader.wake()
+            runCatching { socket.close() }
         }
     }
 
@@ -373,7 +346,9 @@ class GatewayServer(
         }
         val effort = resolveEffort(channel, model, chatRequest)
         // 事件发送器：ResponsesStreamWriter 依赖 SseWriter，WS 模式下 send() 直接发文本帧。
-        val writer = SseWriter(ByteArrayOutputStream(), wsSink = { data, _ -> ws.sendText(data) })
+        val writer = SseWriter(ByteArrayOutputStream(), wsSink = { data, _ ->
+            if (!ws.sendText(data)) throw ClientDisconnectedException()
+        })
         val responsesWriter = ResponsesStreamWriter(writer, responseId, modelKeyRequested, createdAt, effectiveBody)
         var emitted = false
         val result = try {
@@ -389,6 +364,7 @@ class GatewayServer(
         } catch (_: ClientDisconnectedException) {
             return
         }
+        if (ws.isClosed) return
         // WS 的「response.create」实际输入是 effectiveBody.input（含 previous_response_id 拼回的历史），
         // 不是 delta；但 effectiveBody.input 已包含拼接后的全量，直接保存即可。
         if (!result.ok && !emitted && !writer.started) {
@@ -1592,9 +1568,10 @@ class GatewayServer(
         val usage = result.usage
         val duration = result.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt)
         val ttft = result.ttftMs.coerceAtLeast(0)
-        val decodeMs = (duration - ttft).coerceAtLeast(0)
-        val tps = if (decodeMs > 0 && usage.completionTokens > 0) {
-            usage.completionTokens.toDouble() / (decodeMs / 1000.0)
+        // 只有 0 < ttft < duration 才是可用的解码时间窗；ttft 未知时不能把总耗时当解码时间。
+        val ttftValid = ttft > 0 && ttft < duration
+        val tps = if (result.ok && ttftValid) {
+            calculateTps(usage.completionTokens, duration, ttft, cacheHit)
         } else 0.0
         val noUsage = usage.promptTokens == 0 && usage.completionTokens == 0 && usage.cachedTokens == 0 && usage.cacheWriteTokens == 0
         val log = GatewayLog(
@@ -1622,7 +1599,7 @@ class GatewayServer(
             effort = effort,
         )
         repo.addLog(log)
-        repo.recordStats(result.ok, usage, duration, ttft)
+        repo.recordStats(result.ok, usage, duration, if (ttftValid) ttft else 0L)
     }
 
     private fun recordFailure(endpoint: String, model: String, result: ChatResult, stream: Boolean, startedAt: Long, effort: String = "") {
@@ -1820,10 +1797,11 @@ class GatewayServer(
         @Volatile
         var started = false
             private set
+        private var closed = false
 
         @Synchronized
         fun keepAlive() {
-            if (wsSink != null) return
+            if (wsSink != null || closed) return
             // 只有已提交 SSE 流（writer.started）才发注释心跳；首段前不提交 200 头，
             // 这样上游首 Token 前失败仍能切号并以正常 HTTP 4xx/5xx 返回错误给客户端。
             if (started) {
@@ -1849,6 +1827,7 @@ class GatewayServer(
 
         @Synchronized
         fun send(data: String, event: String? = null) {
+            if (closed) return
             start()
             val sink = wsSink
             if (sink != null) {
@@ -1864,6 +1843,8 @@ class GatewayServer(
 
         @Synchronized
         fun close() {
+            if (closed) return
+            closed = true
             if (wsSink != null) return
             if (!started) return
             runCatching {
@@ -1913,6 +1894,18 @@ class GatewayServer(
         private const val MAX_HEADER_LINE = 16 * 1024
         private const val MAX_HEADERS = 128
     }
+}
+
+/**
+ * 生成段解码 TPS：只在请求成功、非缓存命中、首字延迟有效（0 < ttft < duration）且有输出 token 时计算；
+ * 首字未知、时间窗无效或缓存命中返回 0（日志显示「—」），避免把整段耗时当成解码时间。
+ */
+internal fun calculateTps(completionTokens: Int, durationMs: Long, ttftMs: Long, cacheHit: Boolean): Double {
+    if (cacheHit || completionTokens <= 0) return 0.0
+    if (ttftMs <= 0L || ttftMs >= durationMs) return 0.0
+    val decodeMs = durationMs - ttftMs
+    if (decodeMs <= 0L) return 0.0
+    return completionTokens.toDouble() / (decodeMs / 1000.0)
 }
 
 internal fun responsesIncompleteReason(finishReason: String): String? = when (finishReason) {

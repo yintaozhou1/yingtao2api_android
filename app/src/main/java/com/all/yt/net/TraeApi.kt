@@ -893,38 +893,50 @@ object TraeApi {
         // create_agent_task（TraeV3），并在 1 小时内让该账号优先走 v3。
         val preferV3 = TraeV3.isV3Preferred(account.id, model.modelId)
         var v3Tried = false
+        // 已经向客户端交出过正文/推理/工具增量后，绝不能再回退到另一通道重复播放。
+        var emitted = false
+        val guardedDelta: (ChatDelta) -> Unit = { delta ->
+            if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
+                emitted = true
+            }
+            onDelta(delta)
+        }
         if (preferV3) {
             v3Tried = true
-            val v3 = TraeV3.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+            val v3 = TraeV3.chat(account, model, request, timeoutMs, guardedDelta, idleTimeoutMs)
             if (v3 != null) {
                 if (v3.ok) return v3
+                // 已输出过内容后失败：原样返回，不再尝试其它版本，避免两段回答拼接在同一个流里。
+                if (emitted) return v3
                 // v3 对本次请求本身拒绝（如 4001 模型不支持、400 超长）：直接返回，别把请求再打一遍 v5。
                 if (v3.statusCode != 401 && v3.statusCode != 429) return v3
                 TraeV3.clearV3Preferred(account.id, model.modelId)
             }
         }
-        val v5 = TraeV5.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+        val v5 = TraeV5.chat(account, model, request, timeoutMs, guardedDelta, idleTimeoutMs)
         if (v5 != null) {
             if (v5.ok) return v5
+            if (emitted) return v5
             val rejected = v5.statusCode == 429 && (v5.error.contains("4011") || v5.error.contains("access_rejected"))
             if (rejected && !v3Tried) {
-                val v3 = TraeV3.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+                val v3 = TraeV3.chat(account, model, request, timeoutMs, guardedDelta, idleTimeoutMs)
                 if (v3 != null) {
                     if (v3.ok) {
                         TraeV3.markV3Preferred(account.id, model.modelId)
                         return v3
                     }
                     // v5 被端点拒绝且 v3 也失败：v3 的报错更贴近真实原因（如 4001 模型不支持、4011 账号级拒绝）。
-                    if (v3.statusCode != 404) return v3
+                    // 已经输出过内容时无论如何都不再返回 v5，避免两段回答拼接。
+                    if (emitted || v3.statusCode != 404) return v3
                 }
             }
             return v5
         }
         if (!v3Tried) {
-            val v3 = TraeV3.chat(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+            val v3 = TraeV3.chat(account, model, request, timeoutMs, guardedDelta, idleTimeoutMs)
             if (v3 != null) return v3
         }
-        return chatLegacy(account, model, request, timeoutMs, onDelta, idleTimeoutMs)
+        return chatLegacy(account, model, request, timeoutMs, guardedDelta, idleTimeoutMs)
     }
 
     private suspend fun chatLegacy(

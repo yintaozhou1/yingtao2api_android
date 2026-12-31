@@ -829,8 +829,10 @@ object TraeV5 {
                 }
                 finishReason = "tool_calls"
             }
+            // 先记结束时间再等结算：结算等待（最多约 3 秒）不应计入生成耗时 / TPS 分母。
+            val finishedAt = System.currentTimeMillis()
             usage = withSettledUsage(account, turnId, usage)
-            val now = System.currentTimeMillis()
+            val now = finishedAt
             return ChatResult(
                 ok = true,
                 text = text.toString(),
