@@ -38,6 +38,7 @@ internal const val NAV_BAR_SCALE = 0.96f
 @Immutable
 data class CherryPalette(
     val accent: Color,
+    val red: Color,
     val blue: Color,
     val green: Color,
     val yellow: Color,
@@ -49,6 +50,7 @@ data class CherryPalette(
 fun cherryPalette(isDark: Boolean): CherryPalette = if (isDark) {
     CherryPalette(
         accent = Color(0xFF8E8CFF),
+        red = Color(0xFFFF453A),
         blue = Color(0xFF64A8FF),
         green = Color(0xFF30D158),
         yellow = Color(0xFFFFD60A),
@@ -59,6 +61,7 @@ fun cherryPalette(isDark: Boolean): CherryPalette = if (isDark) {
 } else {
     CherryPalette(
         accent = Color(0xFF5A5CE6),
+        red = Color(0xFFFF3B30),
         blue = Color(0xFF0A84FF),
         green = Color(0xFF34C759),
         yellow = Color(0xFFB86B00),

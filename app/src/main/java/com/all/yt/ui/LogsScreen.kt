@@ -9,8 +9,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.all.yt.data.Account
@@ -223,12 +226,21 @@ private fun LogEntryCard(log: GatewayLog, account: Account?) {
                 val accountIdText = account?.userId?.takeIf { it.isNotBlank() }?.let(::maskAccountUid)
                     ?: log.accountId.takeIf { it.isNotBlank() }?.let { it.take(8) + "…" }
                     ?: "—"
+                val effortText = log.effort.trim()
+                val effortColor = effortColor(effortText, palette)
+                val effortDisplay = if (effortText.isEmpty()) "未匹配" else effortLabel(effortText)
+                val title = buildAnnotatedString {
+                    withStyle(SpanStyle(color = statusColor, fontWeight = FontWeight.SemiBold)) {
+                        append("$gatewayName · 账号 $accountIdText · $statusText")
+                    }
+                    withStyle(SpanStyle(color = effortColor, fontWeight = FontWeight.SemiBold)) {
+                        append(" · effort $effortDisplay")
+                    }
+                }
                 Text(
-                    text = "$gatewayName · 账号 $accountIdText · $statusText",
+                    text = title,
                     style = IosTypography.subheadline,
-                    fontWeight = FontWeight.SemiBold,
-                    color = statusColor,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
                 val endpointLabel = log.endpoint.ifBlank { if (log.stream) "/v1/chat/completions" else "—" }
@@ -380,6 +392,25 @@ private fun LogMetricCell(label: String, value: String, valueColor: Color, modif
             modifier = Modifier.padding(top = 2.dp),
         )
     }
+}
+
+internal fun effortLabel(raw: String): String = when (raw.trim().lowercase()) {
+    "low" -> "low"
+    "medium" -> "medium"
+    "high" -> "high"
+    "xhigh", "extra_high" -> "xhigh"
+    "max" -> "max"
+    "" -> "未匹配"
+    else -> raw.trim()
+}
+
+internal fun effortColor(raw: String, palette: CherryPalette): Color = when (raw.trim().lowercase()) {
+    "low" -> palette.red
+    "medium" -> palette.yellow
+    "high" -> palette.blue
+    "xhigh", "extra_high" -> palette.green
+    "max" -> palette.purple
+    else -> palette.yellow
 }
 
 private fun gatewayTitle(log: GatewayLog): String {

@@ -371,12 +371,13 @@ class GatewayServer(
             fail("invalid_request", "invalid responses input")
             return
         }
+        val effort = resolveEffort(channel, model, chatRequest)
         // 事件发送器：ResponsesStreamWriter 依赖 SseWriter，WS 模式下 send() 直接发文本帧。
         val writer = SseWriter(ByteArrayOutputStream(), wsSink = { data, _ -> ws.sendText(data) })
         val responsesWriter = ResponsesStreamWriter(writer, responseId, modelKeyRequested, createdAt, effectiveBody)
         var emitted = false
         val result = try {
-            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = null) { delta ->
+            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = null, effort = effort) { delta ->
                 if (ws.isClosed) throw ClientDisconnectedException()
                 if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
                     synchronized(writer) {
@@ -483,9 +484,10 @@ class GatewayServer(
         val sessionKey = sessionKey(body, request.headers)
         val cacheKeyText = promptCacheKey(body, sessionKey)
         val chatRequest = parseChatRequest(body, sessionKey, cacheKeyText)
+        val effort = resolveEffort(channel, model, chatRequest)
         if (chatRequest.messages.isEmpty()) {
             val result = ChatResult(ok = false, error = "`messages` must be a non-empty array", statusCode = 400, channel = channel, model = model.modelId)
-            recordFailure("/v1/chat/completions", modelKeyRequested, result, stream, startedAt)
+            recordFailure("/v1/chat/completions", modelKeyRequested, result, stream, startedAt, effort)
             writeError(output, 400, result.error, code = "invalid_request")
             return
         }
@@ -499,13 +501,13 @@ class GatewayServer(
             if (cached != null) {
                 val result = cached.copy(durationMs = 0L, ttftMs = 0L)
                 writeChatCompletion(output, modelKeyRequested, result)
-                recordRequest("/v1/chat/completions", modelKeyRequested, result.copy(channel = channel), stream = false, cacheHit = true, startedAt = startedAt)
+                recordRequest("/v1/chat/completions", modelKeyRequested, result.copy(channel = channel), stream = false, cacheHit = true, startedAt = startedAt, effort = effort)
                 return
             }
         }
         val endpoint = "/v1/chat/completions"
         if (!stream) {
-            val result = executeChat(channel, model, chatRequest, endpoint, false, startedAt) {}
+            val result = executeChat(channel, model, chatRequest, endpoint, false, startedAt, effort = effort) {}
             if (!result.ok) {
                 writeError(output, result.statusCode.coerceIn(400, 599), result.error.ifBlank { "upstream error" }, type = errorType(result.statusCode), code = errorCode(result.statusCode))
             } else {
@@ -522,7 +524,7 @@ class GatewayServer(
         val keepAlive = SseKeepAlive(writer)
         keepAlive.start()
         val result = try {
-            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = socket) { delta ->
+            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = socket, effort = effort) { delta ->
                 if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
                     synchronized(writer) {
                         emitted = true
@@ -697,11 +699,12 @@ class GatewayServer(
             writeError(output, 400, "invalid responses input", code = "invalid_request")
             return
         }
+        val effort = resolveEffort(channel, model, chatRequest)
         val responseId = "resp_${UUID.randomUUID().toString().replace("-", "")}"
         val createdAt = System.currentTimeMillis() / 1000L
         val endpoint = "/v1/responses"
         if (!stream) {
-            val result = executeChat(channel, model, chatRequest, endpoint, false, startedAt) {}
+            val result = executeChat(channel, model, chatRequest, endpoint, false, startedAt, effort = effort) {}
             if (!result.ok) {
                 writeError(output, result.statusCode.coerceIn(400, 599), result.error.ifBlank { "upstream error" }, type = errorType(result.statusCode), code = errorCode(result.statusCode))
             } else {
@@ -716,7 +719,7 @@ class GatewayServer(
         val keepAlive = SseKeepAlive(writer)
         keepAlive.start()
         val result = try {
-            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = socket) { delta ->
+            executeChat(channel, model, chatRequest, endpoint, true, startedAt, socket = socket, effort = effort) { delta ->
                 if (delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.toolCallIndex >= 0) {
                     synchronized(writer) {
                         emitted = true
@@ -811,11 +814,12 @@ class GatewayServer(
         stream: Boolean,
         startedAt: Long,
         socket: Socket? = null,
+        effort: String,
         onDelta: (ChatDelta) -> Unit,
     ): ChatResult {
         inFlightChats.incrementAndGet()
         try {
-            return executeChatInternal(channel, model, request, endpoint, stream, startedAt, socket, onDelta)
+            return executeChatInternal(channel, model, request, endpoint, stream, startedAt, socket, effort, onDelta)
         } finally {
             inFlightChats.decrementAndGet()
         }
@@ -829,12 +833,13 @@ class GatewayServer(
         stream: Boolean,
         startedAt: Long,
         socket: Socket? = null,
+        effort: String,
         onDelta: (ChatDelta) -> Unit,
     ): ChatResult {
         val candidates = repo.candidateAccounts(channel, request.sessionKey, model.modelId)
         if (candidates.isEmpty()) {
             val result = ChatResult(ok = false, error = "no logged-in account for ${Channel.fromId(channel)?.displayName ?: channel}", statusCode = 503, channel = channel, model = model.modelId)
-            recordFailure(endpoint, model.key, result, stream, startedAt)
+            recordFailure(endpoint, model.key, result, stream, startedAt, effort)
             return result
         }
         // 重试上限只限制「已发起对话且失败」的次数；刷新失败没发出请求的账号不占预算。
@@ -900,7 +905,7 @@ class GatewayServer(
                         model = model.modelId,
                         accountId = activeAccount.id,
                         durationMs = System.currentTimeMillis() - startedAt,
-                    ).also { recordRequest(endpoint, model.key, it, stream, false, startedAt) }
+                    ).also { recordRequest(endpoint, model.key, it, stream, false, startedAt, effort) }
                 } catch (e: ApiException) {
                     ChatResult(
                         ok = false,
@@ -951,7 +956,7 @@ class GatewayServer(
                     text = if (stream) attempt.text else attempt.text,
                     durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt),
                 )
-                recordRequest(endpoint, model.key, finalResult, stream, false, startedAt)
+                recordRequest(endpoint, model.key, finalResult, stream, false, startedAt, effort)
                 return finalResult
             }
 
@@ -963,20 +968,20 @@ class GatewayServer(
             // 已向客户端流式输出过内容后不换账号重放（避免两段不同回复拼在一起）。
             if (stream && attemptEmitted) {
                 val failed = attempt.copy(accountId = activeAccount.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
-                recordRequest(endpoint, model.key, failed, stream, false, startedAt)
+                recordRequest(endpoint, model.key, failed, stream, false, startedAt, effort)
                 return failed
             }
 
             // 纯请求格式错误（与账号无关）不盲目轮换烧号：参数错误、prompt 超长、code 11128。
             if (isRequestLevelError(attempt)) {
                 val failed = attempt.copy(accountId = activeAccount.id, durationMs = attempt.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt))
-                recordRequest(endpoint, model.key, failed, stream, false, startedAt)
+                recordRequest(endpoint, model.key, failed, stream, false, startedAt, effort)
                 return failed
             }
             // 继续尝试下一个候选账号。
         }
         val result = last ?: ChatResult(ok = false, error = "no available account", statusCode = 503, channel = channel, model = model.modelId)
-        recordRequest(endpoint, model.key, result.copy(accountId = result.accountId), stream, false, startedAt)
+        recordRequest(endpoint, model.key, result.copy(accountId = result.accountId), stream, false, startedAt, effort)
         return result
     }
 
@@ -1108,9 +1113,7 @@ class GatewayServer(
             ?: body.optInt("max_tokens", 0).takeIf { it > 0 }
         val temperature = body.optDouble("temperature", Double.NaN).takeIf { it.isFinite() }
         val stop = parseStop(body.opt("stop"))
-        val effort = body.optString("reasoning_effort").ifBlank {
-            body.optJSONObject("reasoning")?.optString("effort").orEmpty()
-        }.ifBlank { null }
+        val effort = parseEffort(body).ifBlank { null }
         val toolChoice = when (val raw = body.opt("tool_choice")) {
             null -> null
             is String -> raw
@@ -1139,7 +1142,7 @@ class GatewayServer(
         val maxTokens = body.optInt("max_output_tokens", 0).takeIf { it > 0 }
             ?: body.optInt("max_tokens", 0).takeIf { it > 0 }
         val temperature = body.optDouble("temperature", Double.NaN).takeIf { it.isFinite() }
-        val effort = body.optJSONObject("reasoning")?.optString("effort")?.takeIf { it.isNotBlank() }
+        val effort = parseEffort(body, preferResponses = true).ifBlank { null }
         val toolChoice = when (val raw = body.opt("tool_choice")) {
             null -> null
             is String -> raw
@@ -1584,6 +1587,7 @@ class GatewayServer(
         stream: Boolean,
         cacheHit: Boolean,
         startedAt: Long,
+        effort: String = "",
     ) {
         val usage = result.usage
         val duration = result.durationMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - startedAt)
@@ -1615,13 +1619,14 @@ class GatewayServer(
             kind = if (result.ok) "call" else "error",
             cacheHit = cacheHit,
             cacheUnknown = !cacheHit && (usage.cacheUnknown || noUsage),
+            effort = effort,
         )
         repo.addLog(log)
         repo.recordStats(result.ok, usage, duration, ttft)
     }
 
-    private fun recordFailure(endpoint: String, model: String, result: ChatResult, stream: Boolean, startedAt: Long) {
-        recordRequest(endpoint, model, result, stream, false, startedAt)
+    private fun recordFailure(endpoint: String, model: String, result: ChatResult, stream: Boolean, startedAt: Long, effort: String = "") {
+        recordRequest(endpoint, model, result, stream, false, startedAt, effort)
     }
 
     private fun errorType(status: Int): String = when (status) {

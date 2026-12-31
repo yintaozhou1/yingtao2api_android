@@ -350,6 +350,8 @@ data class GatewayLog(
     val cacheHit: Boolean = false,
     /** 上游未提供任何缓存字段时为 true（显示“未知”而不是 0）。 */
     val cacheUnknown: Boolean = false,
+    /** 本次调用实际使用的思考等级；客户端未指定且模型无默认档位时为空。 */
+    val effort: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -376,6 +378,7 @@ data class GatewayLog(
         put("kind", kind)
         put("cacheHit", cacheHit)
         put("cacheUnknown", cacheUnknown)
+        put("effort", effort)
     }
 
     companion object {
@@ -404,6 +407,7 @@ data class GatewayLog(
             kind = obj.optString("kind", "call"),
             cacheHit = obj.optBoolean("cacheHit", false),
             cacheUnknown = obj.optBoolean("cacheUnknown", false),
+            effort = obj.optString("effort"),
         )
     }
 }
